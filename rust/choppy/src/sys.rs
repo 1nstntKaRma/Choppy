@@ -99,6 +99,7 @@ pub const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
 pub const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
 
 pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
 pub const DRIVE_REMOTE: u32 = 4;
 pub const DRIVE_CDROM: u32 = 5;
 pub const DRIVE_RAMDISK: u32 = 6;

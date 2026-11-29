@@ -49,6 +49,7 @@ pub struct VolumeInfo {
     pub fs_flags: u32,              // the file system's FILE_* capability flags
     pub on_usb: bool,               // attached by USB (an SSD in a USB case too)
     pub usb: Option<UsbLink>,       // a USB drive: the speed it runs at and the most it can do (None = not USB, or unknown)
+    pub ssd_by_trim: bool,          // a USB SSD known only by its TRIM: it didn't say whether it seeks
 }
 
 impl Default for VolumeInfo {
@@ -66,6 +67,7 @@ impl Default for VolumeInfo {
             fs_flags: 0,
             on_usb: false,
             usb: None,
+            ssd_by_trim: false,
         }
     }
 }
@@ -170,8 +172,9 @@ pub fn probe(long_path: &WString) -> VolumeInfo {
         } else if drive_type == sys::DRIVE_RAMDISK {
             v.kind = DeviceKind::Ram;
         } else {
-            let (kind, disk, removable, usb) = probe_disk(&root, drive_type);
+            let (kind, disk, removable, usb, by_trim) = probe_disk(&root, drive_type);
             v.kind = kind;
+            v.ssd_by_trim = by_trim;
             v.disk = disk;
             v.removable = removable;
             v.on_usb = usb;
@@ -211,8 +214,8 @@ pub fn same_disk(a: Option<&VolumeInfo>, b: Option<&VolumeInfo>) -> bool {
     }
 }
 
-/// (kind, disk number, removable, attached by USB)
-fn probe_disk(root: &WString, drive_type: u32) -> (DeviceKind, i32, bool, bool) {
+/// (kind, disk number, removable, attached by USB, an SSD known only by its TRIM)
+fn probe_disk(root: &WString, drive_type: u32) -> (DeviceKind, i32, bool, bool, bool) {
     let mut disk = -1;
     let mut usb = false;
     let mut removable = drive_type == sys::DRIVE_REMOVABLE;
@@ -223,10 +226,10 @@ fn probe_disk(root: &WString, drive_type: u32) -> (DeviceKind, i32, bool, bool) 
     } else {
         sys::get_volume_name_for_mount_point(root).map(|vn| vn.trim_end_char('\\'))
     };
-    let Some(dev) = dev else { return (fallback, disk, removable, usb) };
+    let Some(dev) = dev else { return (fallback, disk, removable, usb, false) };
 
     let Ok(h) = sys::create_file(&dev, 0, sys::FILE_SHARE_READ | sys::FILE_SHARE_WRITE, sys::OPEN_EXISTING, 0) else {
-        return (fallback, disk, removable, usb);
+        return (fallback, disk, removable, usb, false);
     };
     if let Some(dn) = StorageDeviceNumber::query(&h) {
         disk = disk_number(dn);
@@ -252,17 +255,39 @@ fn probe_disk(root: &WString, drive_type: u32) -> (DeviceKind, i32, bool, bool) 
         // pluggable: a USB SSD that says it has no seek delay is copied like an SSD (still removable: nothing
         // waits in memory for it); USB hard disks, sticks and cards stay one steady stream
         removable = true;
-        let kind = if knows_seek && !incurs_seek_penalty && bus_type == 7 { DeviceKind::Ssd } else { DeviceKind::Usb };
-        return (kind, disk, removable, usb);
+        let ssd = bus_type == 7
+            && if knows_seek {
+                !incurs_seek_penalty
+            } else {
+                // some USB cases don't say whether the drive seeks (the user's 10 Gbps MS YSUSP20 SSD). One that
+                // takes TRIM and calls itself a fixed disk is flash with an SSD's controller: hard disks don't
+                // take TRIM, sticks and cards call themselves removable media
+                drive_type == sys::DRIVE_FIXED && dd[10] == 0 && usb_ssd_trim(&h)
+            };
+        let kind = if ssd { DeviceKind::Ssd } else { DeviceKind::Usb };
+        return (kind, disk, removable, usb, ssd && !knows_seek);
     }
     if knows_seek {
-        return (if incurs_seek_penalty { DeviceKind::Hdd } else { DeviceKind::Ssd }, disk, removable, usb);
+        return (if incurs_seek_penalty { DeviceKind::Hdd } else { DeviceKind::Ssd }, disk, removable, usb, false);
     }
     if ok && bus_type == 17 {
         /*NVMe*/
-        return (DeviceKind::Ssd, disk, removable, usb);
+        return (DeviceKind::Ssd, disk, removable, usb, false);
     }
-    (DeviceKind::Unknown, disk, removable, usb)
+    (DeviceKind::Unknown, disk, removable, usb, false)
+}
+
+/// DEVICE_TRIM_DESCRIPTOR { Version, Size, TrimEnabled } (12 bytes; 8 = StorageDeviceTrimProperty): the drive takes
+/// TRIM. CHOPPY_USB_TRIM=0 (tests) ignores it: such a drive is copied as a USB stick again.
+fn usb_ssd_trim(h: &sys::Handle) -> bool {
+    if std::env::var_os("CHOPPY_USB_TRIM").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let mut q = [0u8; 12];
+    q[..4].copy_from_slice(&8u32.to_le_bytes());
+    let mut td = [0u8; 12];
+    let (ok, ret) = sys::device_io_control(h, sys::IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut td);
+    ok && ret >= 9 && td[8] != 0
 }
 
 /// The physical disk a volume sits on, or -1. Only a disk device's number counts: numbers of other device types

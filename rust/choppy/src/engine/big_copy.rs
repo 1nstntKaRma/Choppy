@@ -883,13 +883,13 @@ pub fn copy(
 
 /// One small file read ahead into memory (one disk at both ends): opened unbuffered, where it starts on the disk noted
 /// (so a batch is read in disk order), then read whole. None = this file goes the usual way. Some((handle, size, lcn)).
-pub fn open_small(src: &WString) -> Option<(Handle, i64, i64)> {
+pub fn open_small(src: &WString, cached: bool) -> Option<(Handle, i64, i64)> {
     let h = sys::create_file(
         src,
         sys::GENERIC_READ,
         sys::FILE_SHARE_READ | sys::FILE_SHARE_DELETE,
         sys::OPEN_EXISTING,
-        sys::FILE_FLAG_NO_BUFFERING | sys::FILE_FLAG_SEQUENTIAL_SCAN,
+        if cached { sys::FILE_FLAG_SEQUENTIAL_SCAN } else { sys::FILE_FLAG_NO_BUFFERING | sys::FILE_FLAG_SEQUENTIAL_SCAN },
     )
     .ok()?;
     let size = sys::file_size(&h).ok()?;

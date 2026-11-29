@@ -325,6 +325,11 @@ def scenarios(drives):
         s += [
             ('copy-ssd-hdd', c, hd1, 'copy', [], None),
             ('copy-hdd-ssd', hd1, c, 'copy', [], None),
+            # a hard disk into a fast drive: small files in batches, written 8 at once (v2.03)
+            ('copy-hdd-ssd-replace', hd1, c, 'copy', ['--policy', 'replace'], 'conflicts'),
+            ('copy-hdd-ssd-skip', hd1, c, 'copy', ['--policy', 'skip'], 'conflicts'),
+            ('copy-hdd-ssd-resume', hd1, c, 'copy', ['--resume', '--policy', 'replace'], 'conflicts'),
+            ('copy-hdd-ssd-verify', hd1, c, 'copy', ['--verify'], None),
             ('copy-one-hdd', hd1, hd1, 'copy', [], None),
             ('move-cross', c, hd1, 'move', ['--policy', 'keepboth'], 'conflicts'),
             ('move-resume', c, hd1, 'move', ['--resume', '--policy', 'replace'], 'conflicts'),

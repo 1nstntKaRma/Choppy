@@ -212,6 +212,23 @@ pub fn self_test(out_file: Option<&WString>) -> i32 {
         "SSD into a hard disk unchanged",
         ssd_to_hdd.pipe.chunk == 32 << 20 && ssd_to_hdd.pipe.read_depth == 0 && ssd_to_hdd.pipe_ways.len() == 2,
     );
+    // small files from a hard disk into a fast drive: batches read 4 at once in disk order, written 8 at once; within one
+    // hard disk one writer
+    check(
+        "hard disk into an SSD: small files in batches read 4 at once, written 8 at once",
+        hdd_to_ssd.small_batch && hdd_to_ssd.batch_writers && hdd_to_ssd.workers == 8 && hdd_to_ssd.small_depth == 4,
+    );
+    check("within one hard disk: one writer, batches read 4 at once", one.workers == 1 && !one.batch_writers && one.small_depth == 4);
+    // a USB SSD known only by its TRIM: within itself as before (32 MB batches read, then written, with trials, one
+    // file at a time); one that says it has no seek delay keeps the USB case's own way
+    let trim = VolumeInfo { on_usb: true, ssd_by_trim: true, ..vol("vol:t", DeviceKind::Ssd, "NTFS", 4) };
+    let tt = Plan::choose(&copy, Some(&trim), Some(&trim), None);
+    check(
+        "USB SSD by TRIM within itself: batches read, then written",
+        !tt.one_usb && tt.pipe.phased && tt.pipe.chunk == 32 << 20 && !tt.pipe_ways.is_empty() && tt.workers == 1 && tt.small_depth == 1,
+    );
+    let said = VolumeInfo { on_usb: true, ..vol("vol:s", DeviceKind::Ssd, "NTFS", 5) };
+    check("USB SSD that says so, within itself: its own way", Plan::choose(&copy, Some(&said), Some(&said), None).one_usb);
     let fs = |f: Option<&str>| VolumeInfo { file_system: f.map(|s| s.to_string()), ..Default::default() };
     check(
         "FAT32 holds files up to 4 GB",

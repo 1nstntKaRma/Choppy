@@ -182,6 +182,8 @@ pub struct JobSpec {
     pub no_cached_tail: bool,            // tests: the last file's end goes straight to the disk too
     pub tail_mb: i32,                    // tests: how much of each big file's end goes through the cache (-1 = Adaptive)
     pub max_file_test: i64,              // tests: the destination takes no file bigger than this (as FAT32 does at 4 GB)
+    pub small_depth: i32,                // tests: small files of a batch opened and read this many at once (0 = Adaptive)
+    pub small_read: i32,                 // tests: small files of a batch read 1 = through the Windows cache, 0 = past it (-1 = Adaptive)
 }
 
 /// Guid.NewGuid().ToString("N").Substring(0, 12): the first 12 of its 32 lowercase hex digits.
@@ -227,6 +229,8 @@ impl Default for JobSpec {
             no_cached_tail: false,
             tail_mb: -1,
             max_file_test: 0,
+            small_depth: 0,
+            small_read: -1,
         }
     }
 }

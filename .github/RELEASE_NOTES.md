@@ -1,16 +1,16 @@
-## Choppy v2.02
+## Choppy v2.03
 
 ⚡ Windows 10 / 11 - fast, clear file copier ⚡ Everything that matters in one plain, dark window.
 
-### What's in v2.02
-- **Updates in one click:** when a new Choppy is out, the tray icon gets a small green dot and its menu a new **Update to vX**, and Settings shows a softly glowing **Update to vX** at the top. One click is all it takes: Choppy downloads the release from GitHub, checks it against the release's SHA-256 sums and installs it - no questions, no windows. Your settings and the Default file manager stay as they are. The new version starts by itself and says so (in Settings, or over the tray icon).
-  - A copy or a Benchmark that is running is never cut off: the update waits for it to finish (*Update to vX after the copy*).
-  - If something goes wrong, Choppy stays on the version you have and says why; the details are in `update.log` in the Logs folder.
-- **Check for updates** (new in Settings): **At startup** (the default), **X seconds after startup** or **Every X days** - or turn it off. It only asks GitHub which version is the latest.
+### What's in v2.03
+- **USB SSDs that don't say what they are now copy as SSDs:** some USB cases never tell Windows whether the drive inside has to seek, and Choppy copied such a drive like a USB stick - one file at a time. Now a USB drive that takes TRIM and calls itself a fixed disk is copied like the SSD it is. On the test PC, 1,000 small files to or from a 10 Gbps USB SSD took about **0.8 s** instead of 1.1-1.2 s, and a mixed folder 20-30% less time. A copy within that drive keeps its old way (it can't read and write at once).
+- **Small files from a hard disk, faster:** each batch of small files is read with 4 reads waiting at the disk (it no longer waits for one to end before asking for the next), and into an SSD the batch is written 8 files at once. On the test PC, 1,000 small files from a hard disk to the NVMe took about **2.3 s** instead of 2.9 s; within one hard disk 5-10% less time.
+- **Network shares:** many small files go 32 at a time instead of 16 - a NAS spends a fixed time on each file. On the test NAS, many small files took 7-35% less time onto it, off it and within it (250 small files onto it: **8.2 s** instead of 12.5 s). Adaptive mode still tries more on a long copy.
+- **Just as careful:** every kind of copy and move was checked against v2.02 file by file - contents, dates, attributes, extra streams, conflicts, *Resume*, *Check every copy* - with the same results.
 - **Everything carries over:** your settings and unfinished copies (*Resume*) stay as they are.
 
 ### Install / Update
-From v2.02 on, Choppy updates itself (see above). To get v2.02:
-1. Download **Choppy-v2.02.zip** and extract all files (or use the PowerShell one-liner from the README).
+Choppy updates itself: click **Update to v2.03** in the tray icon's menu or at the top of Settings. To install it fresh:
+1. Download **Choppy-v2.03.zip** and extract all files (or use the PowerShell one-liner from the README).
 2. Double-click **Activate Choppy.cmd** (or run `build.ps1` and choose **[1]**).
 3. Remove at any time with **Revert to Windows Copy.cmd**.

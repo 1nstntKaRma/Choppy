@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -150,12 +150,11 @@ impl Wake {
     }
 }
 
-/// Small files read ahead into memory: where each one sits in the batch buffer.
+/// Small files read ahead into memory, each one's bytes waiting for its writer.
 struct SmallBatch {
-    mem: sys::Memory,
-    cap: i64,
-    end: usize,                // index after the batch's last file
-    at: HashMap<usize, usize>, // file (its address) -> where its bytes start
+    cap: i64,                    // the most one batch reads ahead
+    end: usize,                  // every file before this index was in a batch read already (or couldn't be)
+    at: HashMap<usize, (Vec<u8>, usize)>, // file (its address) -> its bytes from that offset on (sector-aligned, with room for the padding)
 }
 
 #[derive(Default)]
@@ -256,6 +255,7 @@ pub struct CopyJob {
     elev_state: Mutex<i32>, // 0 = not asked yet, 1 = yes (hand over), 2 = no
     hand_off: AtomicBool,   // the rest goes to the administrator copy: no new files here
     batch: Mutex<Option<SmallBatch>>,
+    batch_fill: Mutex<()>, // held while a batch is read: one at a time, and no big file starts meanwhile
     pipe_off_at_dest: AtomicBool, // the destination folder is compressed or encrypted: the pipeline would fight it
     pipe_tuner: Mutex<Option<PipeTuner>>, // finds the fastest way for big files on this copy (see PipeTuner)
     tune_summary: Mutex<Option<String>>,  // what it measured, as of the last big file (read without waiting for one)
@@ -377,6 +377,7 @@ impl CopyJob {
             elev_state: Mutex::new(0),
             hand_off: AtomicBool::new(false),
             batch: Mutex::new(None),
+            batch_fill: Mutex::new(()),
             pipe_off_at_dest: AtomicBool::new(false),
             pipe_tuner: Mutex::new(None),
             tune_summary: Mutex::new(None),
@@ -953,6 +954,12 @@ impl CopyJob {
             da != sys::INVALID_FILE_ATTRIBUTES && (da & (sys::FILE_ATTRIBUTE_COMPRESSED | sys::FILE_ATTRIBUTE_ENCRYPTED)) != 0,
             SEQ,
         );
+        // no batches here after all (a compressed or encrypted destination folder, another engine): small files from the
+        // hard disk go one at a time again - several at once there jump between them (1,000 small files from a hard
+        // disk into the NVMe: 8 at once 5.5 s, batches 2.5 s)
+        if plan.batch_writers && s.force_workers <= 0 && !self.batch_allowed(&plan) {
+            plan.workers = 1;
+        }
         let (big_threshold, workers, can_tune, max_workers) = (plan.big_threshold, plan.workers, plan.can_tune, plan.max_workers);
         *self.plan_mut() = Some(plan);
 
@@ -1108,22 +1115,32 @@ impl CopyJob {
             if f.st() == FileState::Failed {
                 continue; // failed before it started (too big for the drive)
             }
+            let batched = self.batch_on();
             if big {
+                // a batch being read has the disk to itself: a big file starts once it is in memory
+                let _fill = batched.then(|| lock(&self.batch_fill));
                 let mut n = lock(&self.big_in_flight);
                 while *n >= self.plan_get(|p| p.big_slots) && !self.canceled() {
                     n = wait_timeout(&self.big_cv, n, Duration::from_millis(200));
                 }
                 *n += 1;
             }
-            // one disk at both ends: small files are read ahead in batches (read everything, then write everything)
-            if self.batch_on()
-                && f.size() < self.plan_get(|p| p.pipe_threshold)
-                && lock(&self.batch).as_ref().is_none_or(|b| i >= b.end)
-            {
-                self.fill_batch(i);
+            // a hard disk at either end: small files are read ahead in batches (read everything, then write everything)
+            let small = batched && f.size() < self.plan_get(|p| p.pipe_threshold);
+            while small && !self.in_batch(i, f) && !self.canceled() {
+                let _fill = lock(&self.batch_fill);
+                if !self.in_batch(i, f) {
+                    self.fill_batch(i);
+                }
             }
             if let Err(e) = catch_unwind(AssertUnwindSafe(|| self.process_file(f))) {
                 self.mark_failed(f, format!("Unexpected error: {}", panic_message(&*e)));
+            }
+            if small {
+                // whichever way it went (skipped, failed, the usual way), its bytes read ahead aren't needed any more
+                if let Some(b) = lock(&self.batch).as_mut() {
+                    b.at.remove(&(Arc::as_ptr(f) as usize));
+                }
             }
             if big {
                 let mut n = lock(&self.big_in_flight);
@@ -1515,98 +1532,171 @@ impl CopyJob {
     // ---------- one disk at both ends, many small files: read a batch, then write it ----------
 
     fn batch_on(&self) -> bool {
+        lock(&self.plan).as_ref().is_some_and(|p| self.batch_allowed(p))
+    }
+
+    fn batch_allowed(&self, p: &Plan) -> bool {
         let s = &self.spec;
-        let plan = lock(&self.plan);
-        let Some(p) = plan.as_ref() else { return false };
         p.pipeline
             && (p.small_batch || s.small_mode.as_deref() == Some("batch"))
-            && p.workers == 1
+            && (p.workers == 1 || p.batch_writers)
             && !p.can_tune
             && s.engine.is_none()
             && !self.pipe_off_at_dest.load(SEQ)
             && s.small_mode.as_deref() != Some("off")
     }
 
+    /// The file at index i has its bytes read ahead already, or its batch was read (it couldn't be: it goes the usual way).
+    fn in_batch(&self, i: usize, f: &Arc<FileItem>) -> bool {
+        lock(&self.batch).as_ref().is_some_and(|b| i < b.end || b.at.contains_key(&(Arc::as_ptr(f) as usize)))
+    }
+
     /// Reads the small files from index i on (up to 256 MB, 1,024 files) into memory, in the order they sit on the
     /// disk: the heads sweep once over the sources; then they are written through the cache, whose own writer puts
-    /// them out in one sweep while the next batch is read.
+    /// them out in one sweep while the next batch is read. Called with batch_fill held: one batch is read at a time,
+    /// and no big file starts meanwhile.
     fn fill_batch(self: &Arc<Self>, i: usize) {
-        let mut guard = lock(&self.batch);
-        if guard.is_none() {
-            let mut cap: i64 = 256 << 20;
-            if let Some((phys, _)) = sys::memory_status() {
-                cap = (32i64 << 20).max(cap.min((phys / 8) as i64));
+        // a big file still being copied by another writer has the disk to itself until it ends
+        {
+            let mut n = lock(&self.big_in_flight);
+            while *n > 0 && !self.canceled() {
+                n = wait_timeout(&self.big_cv, n, Duration::from_millis(200));
             }
-            let Some(mem) = sys::Memory::commit(cap as usize) else { return };
-            *guard = Some(SmallBatch { mem, cap, end: 0, at: HashMap::new() });
         }
-        let batch = guard.as_mut().unwrap();
-        batch.at.clear();
-        let (pipe_threshold, pipe_align) = self.plan_get(|p| (p.pipe_threshold, p.pipe.align));
-        let align = 4096.max(pipe_align);
+        let (cap, from) = {
+            let mut guard = lock(&self.batch);
+            let b = guard.get_or_insert_with(|| {
+                let mut cap: i64 = 256 << 20;
+                if let Some((phys, _)) = sys::memory_status() {
+                    cap = (32i64 << 20).max(cap.min((phys / 8) as i64));
+                }
+                SmallBatch { cap, end: 0, at: HashMap::new() }
+            });
+            (b.cap, b.end)
+        };
+        let (pipe_threshold, pipe_align, depth, cached) = self.plan_get(|p| (p.pipe_threshold, p.pipe.align, p.small_depth, p.small_read_cached));
+        let depth = (if self.spec.small_depth > 0 { self.spec.small_depth } else { depth }).clamp(1, 32) as usize;
+        let cached = if self.spec.small_read >= 0 { self.spec.small_read == 1 } else { cached };
+        // each file's bytes get room for the sector padding (reads past the cache, and writes too with --small unbuf)
+        let align = 4096.max(pipe_align) as i64;
+        let round = |n: i64| (n + align - 1) / align * align;
         let files = self.files();
-        let mut open: Vec<(usize, sys::Handle, i64)> = Vec::new(); // (file index, handle, lcn)
-        let mut place: HashMap<usize, (usize, usize)> = HashMap::new(); // file index -> (where, room)
-        let mut used: i64 = 0;
-        let mut j = i;
-        while j < files.len() && open.len() < 1024 && !self.canceled() {
+        let batchable = |f: &FileItem| f.size() < pipe_threshold && (f.attr & big_copy::SKIP_ATTRS) == 0;
+        // the batch goes on from where the last one ended (the writers take files in order: everything before i was
+        // taken), past the big ones there - their writers copy them the usual way
+        let mut first = from;
+        while first < i && !batchable(&files[first]) {
+            first += 1;
+        }
+        // the files this batch takes, by their listed sizes: small ones in a row, up to 1,024 and the batch's memory
+        let mut picks: Vec<usize> = Vec::new();
+        let mut listed: i64 = 0;
+        let mut j = first;
+        while j < files.len() && picks.len() < 1024 {
             let f = &files[j];
-            if f.size() >= pipe_threshold || (f.attr & big_copy::SKIP_ATTRS) != 0 {
+            if !batchable(f) {
                 break; // a big one: the batch ends here
             }
-            let mut room = (f.size() + align as i64 - 1) / align as i64 * align as i64;
-            if used + room > batch.cap {
+            if listed + round(f.size()) > cap {
                 break;
             }
-            let Some((h, size, lcn)) = big_copy::open_small(&f.src) else {
-                j += 1;
-                continue; // this one goes the usual way
-            };
-            room = (size + align as i64 - 1) / align as i64 * align as i64;
-            if size != f.size() && used + room > batch.cap {
-                drop(h);
-                break;
-            }
-            place.insert(j, (used as usize, room as usize));
-            used += room;
-            open.push((j, h, lcn));
+            listed += round(f.size());
+            picks.push(j);
             j += 1;
         }
-        batch.end = j;
-        // in disk order: one sweep of the heads instead of a jump per file
-        open.sort_by_key(|o| o.2);
-        for (k, h, _) in &open {
+        // opened `depth` at once: each open waits on the disk for the file's record
+        let opened: Vec<Mutex<Option<(sys::Handle, i64, i64)>>> = picks.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let open_some = || {
+            loop {
+                let n = next.fetch_add(1, SEQ);
+                if n >= picks.len() || self.canceled() {
+                    return;
+                }
+                *lock(&opened[n]) = big_copy::open_small(&files[picks[n]].src, cached); // None: this one goes the usual way
+            }
+        };
+        run_at_once(depth.min(picks.len()), &open_some);
+        // their sizes now; one that no longer fits ends the batch there
+        let mut reads: Vec<(usize, sys::Handle, i64, i64, Option<(i64, Vec<u8>, usize)>)> = Vec::new(); // (file index, handle, lcn, room, bytes read)
+        let mut used: i64 = 0;
+        let mut end = j;
+        for (n, cell) in opened.into_iter().enumerate() {
+            let Some((h, size, lcn)) = cell.into_inner().unwrap_or_else(|e| e.into_inner()) else { continue };
             if self.canceled() {
                 break;
             }
-            self.wait_to_run();
-            let f = &files[*k];
-            // the size again (C# ignored a failure here and copied an empty file: it can't fail on an open handle, but
-            // if it does the file goes the usual way)
-            let Ok(size) = sys::file_size(h) else { continue };
-            let (start, room) = place[k];
-            // never past the room this file was given (C# read the new size in whole: it can't grow while it is open
-            // without sharing writes, but a neighbour's bytes must never be at stake)
-            if ((size + align as i64 - 1) / align as i64 * align as i64) as usize > room {
-                continue;
+            if used + round(size) > cap {
+                end = picks[n];
+                break; // the handles left close here
             }
-            let mem = batch.mem.bytes_mut();
-            if big_copy::read_small(h, &mut mem[start..start + room], size, align) {
-                if size != f.size() {
-                    add(&self.total_bytes, size - f.size());
-                    f.set_size(size);
-                }
-                batch.at.insert(Arc::as_ptr(f) as usize, start);
-            }
+            used += round(size);
+            reads.push((picks[n], h, lcn, round(size), None));
         }
+        // in disk order: one sweep of the heads instead of a jump per file; with `depth` reads out at once the disk
+        // has the next ones queued when one ends (1,000 small files from a hard disk into the NVMe, the same files six
+        // times each: one out 2.93 s, four out 2.44 s; within each of two hard disks 5.43 / 6.63 s -> 4.92 / 5.93)
+        reads.sort_by_key(|r| r.2);
+        let reads: Vec<Mutex<_>> = reads.into_iter().map(Mutex::new).collect();
+        let next = AtomicUsize::new(0);
+        let read_some = || {
+            loop {
+                let n = next.fetch_add(1, SEQ);
+                if n >= reads.len() || self.canceled() {
+                    return;
+                }
+                self.wait_to_run();
+                if self.canceled() {
+                    return;
+                }
+                let mut g = lock(&reads[n]);
+                let r = &mut *g;
+                // the size again (C# ignored a failure here and copied an empty file: it can't fail on an open handle, but
+                // if it does the file goes the usual way)
+                let Ok(size) = sys::file_size(&r.1) else { continue };
+                // never more than the room this file was given (it can't grow while it is open without sharing writes)
+                if round(size) > r.3 {
+                    continue;
+                }
+                // no memory for it: the usual way copies it. Past the cache the bytes start at a sector boundary of
+                // their buffer (a little more is taken to find one)
+                let room = round(size) as usize;
+                let extra = if cached { 0 } else { align as usize };
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(room + extra).is_err() {
+                    continue;
+                }
+                buf.resize(room + extra, 0);
+                let off = if cached { 0 } else { (align as usize - buf.as_ptr() as usize % align as usize) % align as usize };
+                if big_copy::read_small(&r.1, &mut buf[off..off + room], size, if cached { 1 } else { align as i32 }) {
+                    r.4 = Some((size, buf, off));
+                }
+            }
+        };
+        run_at_once(depth.min(reads.len()), &read_some);
+        let mut guard = lock(&self.batch);
+        let batch = guard.as_mut().expect("the batch");
+        for r in reads {
+            let (k, _, _, _, got) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+            let Some((size, buf, off)) = got else { continue };
+            let f = &files[k];
+            if size != f.size() {
+                add(&self.total_bytes, size - f.size());
+                f.set_size(size);
+            }
+            batch.at.insert(Arc::as_ptr(f) as usize, (buf, off));
+        }
+        // only now: a writer that waits for one of these files looks again once batch_fill is free. Always on by one at
+        // least (a file that grew past the batch's memory goes the usual way), so the writer waiting for file i gets there
+        batch.end = if self.canceled() { j } else { end }.max(first + 1).max(from);
         // the handles close here
     }
 
     /// A file of the batch: written from memory in one go (else false: the usual way). Some(error) = it went this way.
+    /// Several writers at once each write their own file's bytes, taken out of the batch.
     fn copy_from_batch(self: &Arc<Self>, f: &Arc<FileItem>, temp: &WString, t: &Transfer) -> Option<u32> {
-        let mut guard = lock(&self.batch);
-        let batch = guard.as_mut()?;
-        let at = batch.at.remove(&(Arc::as_ptr(f) as usize))?;
+        let (mut buf, off) = lock(&self.batch).as_mut()?.at.remove(&(Arc::as_ptr(f) as usize))?;
+        let data = &mut buf[off..];
         if self.canceled() || t.skip.load(SEQ) {
             return Some(sys::ERROR_REQUEST_ABORTED);
         }
@@ -1620,10 +1710,6 @@ impl CopyJob {
         };
         let align = 4096.max(self.plan_get(|p| p.pipe.align));
         let size = f.size();
-        let room = ((size + align as i64 - 1) / align as i64 * align as i64) as usize;
-        let mem = batch.mem.bytes_mut();
-        let end = (at + room).min(mem.len());
-        let data = &mut mem[at..end];
         let rename_to = lock(&t.rename_to).clone();
         let w = big_copy::write_small(temp, data, size, align, f.ctime, f.mtime, f.attr, rename_to.as_ref(), cached, self.dest_local(), t.marked);
         if w.err == big_copy::NOT_SUPPORTED {
@@ -1644,7 +1730,6 @@ impl CopyJob {
             t.has_src_hash.store(true, SEQ);
             t.src_hash.store(x.digest(), SEQ);
         }
-        drop(guard);
         t.done.store(size, SEQ);
         add(&self.done_bytes, size);
         self.throttle(size);
@@ -3096,6 +3181,21 @@ struct Probe {
     base_rate: f64,
     saved: i32,
     interrupts: i32,
+}
+
+/// Runs `work` on `n` threads at once, this one among them, until each returns (fewer when Windows gives no more).
+fn run_at_once(n: usize, work: &(dyn Fn() + Sync)) {
+    if n <= 1 {
+        return work();
+    }
+    std::thread::scope(|sc| {
+        for _ in 1..n {
+            if std::thread::Builder::new().spawn_scoped(sc, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
 }
 
 /// Threads that list a folder tree at once (the analysis, the destination check) or give its folders their dates: a
