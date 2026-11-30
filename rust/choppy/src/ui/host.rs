@@ -29,6 +29,10 @@ pub trait Content {
     /// The whole client area's tree (DIPs).
     fn build(&mut self, ui: &UiState) -> El;
     fn click(&mut self, _h: &mut Host, _id: u32) {}
+    /// The left button went down on a control (its click comes when it is let go over it).
+    fn press(&mut self, _h: &mut Host, _id: u32, _x: f64, _y: f64) {}
+    /// The mouse moved while a control is held (a scroll bar's thumb dragged).
+    fn drag(&mut self, _h: &mut Host, _id: u32, _x: f64, _y: f64) {}
     /// A key before the host's own handling; true = handled.
     fn key(&mut self, _h: &mut Host, _vk: u16) -> bool {
         false
@@ -480,6 +484,10 @@ impl Host {
                         self.invalidate();
                     }
                 }
+                let held = self.ui.pressed;
+                if held != 0 && c.text_box(held).is_none() {
+                    c.drag(self, held, x, y);
+                }
                 if hot != self.ui.hot {
                     self.ui.hot = hot;
                     self.invalidate();
@@ -516,6 +524,8 @@ impl Host {
                     let p = tb.pos_at(&g, s, hit.rect, &st, x);
                     tb.mouse_down(p, win::key_down(VK_SHIFT), dbl);
                     self.ui.caret_on = true;
+                } else {
+                    c.press(self, hit.id, x, y);
                 }
                 self.invalidate();
                 true

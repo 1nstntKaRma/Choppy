@@ -87,7 +87,9 @@ pub enum Kind {
     Draw { size: (f64, f64), draw: DrawFn },
     Image { img: Option<Image>, opacity: f64, fill: bool },
     /// A vertical ScrollViewer (VerticalScrollBarVisibility Auto) around its one child; `offset` = scrolled DIPs.
-    Scroll { offset: f64 },
+    /// `bar` = the id its scroll bar answers to when there is something to scroll (0 = only the wheel scrolls it);
+    /// `hot` = that bar under the mouse or held (drawn wider and lighter).
+    Scroll { offset: f64, bar: u32, hot: bool },
 }
 
 /// One element of the tree.
@@ -291,9 +293,47 @@ impl El {
     pub fn push(&mut self, c: El) {
         self.children.push(c);
     }
+    /// A scroll viewer's bar can be dragged and clicked: it answers to `id` (`hot` = under the mouse or held).
+    pub fn bar(mut self, id: u32, hot: bool) -> El {
+        if let Kind::Scroll { bar, hot: h, .. } = &mut self.kind {
+            *bar = id;
+            *h = hot;
+        }
+        self
+    }
 
     fn collapsed(&self) -> bool {
         self.vis == Vis::Collapsed
+    }
+
+    // ---------- a laid-out scroll viewer ----------
+
+    /// How far it is scrolled (DIPs).
+    pub fn scroll_offset(&self) -> f64 {
+        if let Kind::Scroll { offset, .. } = self.kind { offset } else { 0.0 }
+    }
+    /// How far it can scroll (0 = everything shows).
+    pub fn scroll_max(&self) -> f64 {
+        (self.extent.0 - self.extent.1).max(0.0)
+    }
+    /// The bar's thumb (the bar's full width; None = nothing to scroll).
+    pub fn scroll_thumb(&self) -> Option<Rect> {
+        let (content, view) = self.extent;
+        if content <= view + 0.5 {
+            return None;
+        }
+        let th = (view * view / content).max(THUMB_MIN).min(view);
+        let ty = self.rect.y + (view - th) * (self.scroll_offset() / (content - view)).clamp(0.0, 1.0);
+        Some(Rect::new(self.rect.r() - BAR_W, ty, BAR_W, th))
+    }
+    /// The offset that puts the thumb's top at `top` (clamped to the ends).
+    pub fn scroll_for_thumb(&self, top: f64) -> f64 {
+        let Some(t) = self.scroll_thumb() else { return 0.0 };
+        let travel = self.extent.1 - t.h;
+        if travel <= 0.0 {
+            return 0.0;
+        }
+        ((top - self.rect.y) / travel).clamp(0.0, 1.0) * self.scroll_max()
     }
 }
 
@@ -340,8 +380,13 @@ pub fn image(img: Option<Image>) -> El {
     El::new(Kind::Image { img, opacity: 1.0, fill: false })
 }
 pub fn scroll(offset: f64, content: El) -> El {
-    El::new(Kind::Scroll { offset }).child(content)
+    El::new(Kind::Scroll { offset, bar: 0, hot: false }).child(content)
 }
+
+/// The scroll bar's width, inside the viewer's right edge.
+const BAR_W: f64 = 8.0;
+/// Its smallest thumb.
+const THUMB_MIN: f64 = 16.0;
 
 impl El {
     /// A Border's BorderThickness side by side ("0,0,0,1").
@@ -656,8 +701,8 @@ impl El {
                 // without the bar first; a content taller than the room gets the bar (8 wide) and is measured again
                 ch.measure(lx, (c.0, INF));
                 if ch.desired.1 > c.1 && !close(ch.desired.1, c.1) {
-                    ch.measure(lx, ((c.0 - 8.0).max(0.0), INF));
-                    (ch.desired.0 + 8.0, ch.desired.1.min(c.1))
+                    ch.measure(lx, ((c.0 - BAR_W).max(0.0), INF));
+                    (ch.desired.0 + BAR_W, ch.desired.1.min(c.1))
                 } else {
                     (ch.desired.0, ch.desired.1.min(c.1))
                 }
@@ -743,17 +788,17 @@ impl El {
                 s
             }
             Kind::Draw { .. } | Kind::Image { .. } => s,
-            Kind::Scroll { offset } => {
+            Kind::Scroll { offset, .. } => {
                 let off = *offset;
                 let Some(ch) = self.children.first_mut() else { return s };
                 let content_h = ch.desired.1;
                 let bar = content_h > s.1 && !close(content_h, s.1);
-                let vw = if bar { (s.0 - 8.0).max(0.0) } else { s.0 };
+                let vw = if bar { (s.0 - BAR_W).max(0.0) } else { s.0 };
                 let max_off = (content_h - s.1).max(0.0);
                 let off = lx.rnd(off.clamp(0.0, max_off));
                 ch.arrange(lx, Rect::new(0.0, -off, vw.max(ch.desired.0), content_h), at);
                 self.extent = (content_h, s.1);
-                if let Kind::Scroll { offset } = &mut self.kind {
+                if let Kind::Scroll { offset, .. } = &mut self.kind {
                     *offset = off;
                 }
                 s
@@ -847,15 +892,34 @@ impl El {
         }
         let r = |v: f64| v;
         let cw = Self::resolve(&cols, c.0, &kids_w, &r);
+        // heights: auto and pixel cells first; with a height to share, a cell in a star row then gets the star's share
+        // of what is left (as WPF's Grid: a ScrollViewer in a * row scrolls instead of growing past the rows below)
+        let share = c.1.is_finite() && rows.iter().any(|d| matches!(d, Len::Star(_)));
         let mut kids_h = Vec::new();
-        for ch in self.children.iter_mut() {
+        let mut in_star = Vec::new();
+        for (i, ch) in self.children.iter_mut().enumerate() {
             let (cs, ce) = (ch.col.min(cols.len() - 1), (ch.col + ch.col_span).min(cols.len()));
             let (rs, re) = (ch.row.min(rows.len() - 1), (ch.row + ch.row_span).min(rows.len()));
+            if share && (rs..re).any(|j| matches!(rows[j], Len::Star(_))) {
+                in_star.push(i);
+                continue;
+            }
             let w: f64 = cw[cs..ce].iter().sum();
             let auto_rows = (rs..re).all(|j| !matches!(rows[j], Len::Px(_)));
             let h = if auto_rows || !c.1.is_finite() { INF } else { (rs..re).map(|j| if let Len::Px(v) = rows[j] { v } else { 0.0 }).sum() };
             ch.measure(lx, (w, h));
             kids_h.push((rs, re - rs, ch.desired.1));
+        }
+        if !in_star.is_empty() {
+            let rh0 = Self::resolve(&rows, c.1, &kids_h, &r);
+            for i in in_star {
+                let ch = &mut self.children[i];
+                let (cs, ce) = (ch.col.min(cols.len() - 1), (ch.col + ch.col_span).min(cols.len()));
+                let (rs, re) = (ch.row.min(rows.len() - 1), (ch.row + ch.row_span).min(rows.len()));
+                let w: f64 = cw[cs..ce].iter().sum();
+                ch.measure(lx, (w, rh0[rs..re].iter().sum()));
+                kids_h.push((rs, re - rs, ch.desired.1));
+            }
         }
         // the widths again with the star cells' real sizes when the width is open
         let rh = Self::resolve(&rows, c.1, &kids_h, &r);
@@ -1055,18 +1119,21 @@ impl El {
             }
             _ => {}
         }
-        if let Kind::Scroll { offset } = &self.kind {
+        if let Kind::Scroll { hot, .. } = &self.kind {
             cv.push_clip(r);
             for ch in self.children.iter() {
                 ch.draw(cv);
             }
             cv.pop_clip();
-            let (content, view) = self.extent;
-            if content > view + 0.5 {
-                // the thumb (Theme.xaml ThumbStyle: #454C56, corners 3, Margin 2,0) in an 8 wide bar
-                let th = (view * view / content).max(16.0).min(view);
-                let ty = r.y + (view - th) * (offset / (content - view)).clamp(0.0, 1.0);
-                cv.fill_round(Rect::new(r.r() - 8.0 + 2.0, ty, 4.0, th), 3.0, 0xFF454C56);
+            if let Some(t) = self.scroll_thumb() {
+                if *hot {
+                    // under the mouse or held: the bar's track shows, the thumb wider and lighter
+                    cv.fill_round(Rect::new(t.x, r.y, BAR_W, r.h), 4.0, 0xFF262B33);
+                    cv.fill_round(Rect::new(t.x + 1.0, t.y, BAR_W - 2.0, t.h), 3.0, 0xFF6B737E);
+                } else {
+                    // the thumb (Theme.xaml ThumbStyle: #454C56, corners 3, Margin 2,0) in an 8 wide bar
+                    cv.fill_round(Rect::new(t.x + 2.0, t.y, BAR_W - 4.0, t.h), 3.0, 0xFF454C56);
+                }
             }
         } else {
             for ch in self.children.iter() {
@@ -1097,6 +1164,17 @@ impl El {
         let inner = if matches!(self.kind, Kind::Scroll { .. }) { r } else { clip };
         for ch in self.children.iter() {
             ch.hits(out, inner);
+        }
+        // a scroll bar that can be held: over the content (the last one wins), a little wider than it is drawn so
+        // it is easy to catch
+        if let Kind::Scroll { bar, .. } = self.kind
+            && bar != 0
+            && self.scroll_thumb().is_some()
+        {
+            let b = Rect::new(self.rect.r() - BAR_W - 4.0, self.rect.y, BAR_W + 12.0, self.rect.h).intersect(&clip);
+            if b.w > 0.0 && b.h > 0.0 {
+                out.push(Hit { id: bar, rect: b, cursor: Cursor::Arrow, tip: None, focusable: false });
+            }
         }
     }
 

@@ -35,6 +35,8 @@ const FOLDER: u32 = 10;
 const REPORT: u32 = 11;
 const AGAIN: u32 = 12;
 const START: u32 = 13;
+/// The results' scroll bar.
+const BAR: u32 = 14;
 const DRIVE0: u32 = 100;
 
 const T_TICK: usize = T_USER + 1;
@@ -101,6 +103,11 @@ pub struct BenchContent {
     totals: Option<BenchTotals>,
     rows: Vec<Row>,
     scroll: f64,
+    /// The list was at its end at the last paint: a new result scrolls it to the end again (scrolled up to read, it
+    /// stays where it is).
+    follow: bool,
+    /// The thumb held this far below its top (None = the track was clicked).
+    grab: Option<f64>,
     /// ResultsScroll.MaxHeight (FitToScreen).
     list_max: f64,
     icon: Option<Image>,
@@ -160,6 +167,8 @@ impl BenchContent {
             totals: None,
             rows: Vec::new(),
             scroll: 0.0,
+            follow: true,
+            grab: None,
             list_max: 420.0,
             icon: None,
             is_max: false,
@@ -361,8 +370,10 @@ impl BenchContent {
             let new_route = self.last_route != Some(route);
             self.last_route = Some(route);
             self.rows.push(Row { r: r.clone(), new_route });
-            // ResultsScroll.ScrollToEnd()
-            self.scroll = f64::MAX / 4.0;
+            if self.follow {
+                // ResultsScroll.ScrollToEnd()
+                self.scroll = f64::MAX / 4.0;
+            }
         }
         self.shown = all.len();
         self.show_summary(&all, final_, false);
@@ -416,8 +427,11 @@ impl BenchContent {
         let wa_h = (wa.3 - wa.1) as f64 / s;
         // from its parts: the window itself takes its new height a moment later
         let other = self.need(h, 0.0);
-        self.list_max = (wa_h - 24.0 - other).max(60.0);
         let list_h = h.last.as_ref().and_then(|t| t.find("ResultsList")).map(|e| e.rect.h).unwrap_or(0.0);
+        // 12 free above and below it; on a short screen the list still gets the rows the window's smallest height
+        // keeps (update_min_height), and the window fills the work area
+        let keep = list_h.min(120.0).min(wa_h - other);
+        self.list_max = (wa_h - 24.0 - other).max(keep).max(60.0);
         let height = other + list_h.min(self.list_max);
         let (l, t, _, _) = h.win.rect();
         if (t as f64 / s) + height > wa.3 as f64 / s && !crate::testhook::park() {
@@ -447,11 +461,14 @@ impl BenchContent {
     /// The height everything takes but the results list, with this much of the list.
     fn need(&self, h: &Host, list: f64) -> f64 {
         let Some(t) = &h.last else { return 0.0 };
-        let hh = |n: &str| t.find(n).map(|e| if e.vis == Vis::Collapsed { 0.0 } else { e.rect.h }).unwrap_or(0.0);
+        // a row with its margins (the buttons' row and the summary note have theirs on top)
+        let hm = |n: &str| t.find(n).filter(|e| e.vis != Vis::Collapsed).map(|e| e.rect.h + e.margin.h()).unwrap_or(0.0);
         // 46 + the border + Body's margins + the rows but the results
-        let mut min = 46.0 + 2.0 + 2.0 + 20.0 + hh("Row0") + hh("Row1") + hh("Row2") + hh("Row4");
+        let mut min = 46.0 + 2.0 + 2.0 + 20.0 + hm("Row0") + hm("Row1") + hm("Row2") + hm("Row4");
         if self.results_visible {
-            min += 18.0 + hh("SummaryText") + hh("SummaryNote") + 12.0 + 2.0 + 8.0 + hh("ResultsHead") + 14.0 + list;
+            // the results as they are, with this much of the list
+            let shown = t.find("ResultsScroll").map(|e| e.rect.h).unwrap_or(0.0);
+            min += hm("ResultsPanel") - shown + list;
         }
         min
     }
@@ -463,7 +480,15 @@ impl BenchContent {
         let list_h = h.last.as_ref().and_then(|t| t.find("ResultsList")).map(|e| e.rect.h).unwrap_or(0.0);
         let wa = h.win.work_area();
         let min = self.need(h, list_h.min(120.0)).min((wa.3 - wa.1) as f64 / s).ceil();
-        h.win.set_min_track((800.0 * s).round() as i32, (min * s).round() as i32);
+        let px = (min * s).round() as i32;
+        h.win.set_min_track((800.0 * s).round() as i32, px);
+        // sized by hand, it can be left shorter than that (restored to an old size, the drives opened): Windows holds
+        // only a dragged edge to it, so it grows now - kept on the screen
+        let (l, t, r, b) = h.win.rect();
+        if !self.auto_height && b - t + 1 < px {
+            let top = if crate::testhook::park() { t } else { t.min(wa.3 - px).max(wa.1) };
+            h.win.set_pos(l, top, r - l, px);
+        }
     }
 
     // ================= running =================
@@ -525,6 +550,7 @@ impl BenchContent {
         self.close_when_done = false;
         h.win.kill_timer(T_RESCAN);
         self.rows.clear();
+        self.follow = true;
         self.progress_visible = true;
         self.results_visible = true;
         self.intro_visible = false;
@@ -881,9 +907,16 @@ impl BenchContent {
                 let (l, t, r_, b_) = h.win.rect();
                 let wa = h.win.work_area();
                 let list = h.last.as_ref().and_then(|t| t.find("ResultsList")).map(|e| e.rect.h).unwrap_or(0.0);
-                let scroll = h.last.as_ref().and_then(|t| t.find("ResultsScroll")).map(|e| e.rect.h).unwrap_or(0.0);
+                let sv = h.last.as_ref().and_then(|t| t.find("ResultsScroll"));
+                let scroll = sv.map(|e| e.rect.h).unwrap_or(0.0);
+                let at = sv.map(|e| format!(" scrolled {}/{}", e.scroll_offset().round(), e.scroll_max().round())).unwrap_or_default();
+                // the buttons' row under the results, never over them
+                let gap = match (h.last.as_ref().and_then(|t| t.find("ResultsPanel")), h.last.as_ref().and_then(|t| t.find("Row4"))) {
+                    (Some(p), Some(b)) if p.vis == Vis::Visible => format!(" buttonsGap {}", (b.rect.y - p.rect.b()).round()),
+                    _ => String::new(),
+                };
                 format!(
-                    "{} {},{} {}x{} min 800x{} sizeToContent {} list {}/{} workArea {},{} {}x{} dpi {}",
+                    "{} {},{} {}x{} min 800x{} sizeToContent {} list {}/{}{at}{gap} workArea {},{} {}x{} dpi {}",
                     if h.win.is_maximized() {
                         "Maximized"
                     } else if h.win.is_minimized() {
@@ -1293,7 +1326,6 @@ impl Content for BenchContent {
             list.push(self.result_row(row, i == 0));
         }
         let results = grid(&[], &[Len::Auto, Len::Auto, Len::Star(1.0)])
-            .row(3)
             .m(0.0, 18.0, 0.0, 0.0)
             .top()
             .shown(self.results_visible)
@@ -1305,7 +1337,7 @@ impl Content for BenchContent {
                     .row(2)
                     .m(0.0, 12.0, 0.0, 0.0)
                     .named("ResultsCard")
-                    .child(grid(&[], &[Len::Auto, Len::Star(1.0)]).child(head_g).child(scroll(self.scroll, list).row(1).max_h(self.list_max).named("ResultsScroll"))),
+                    .child(grid(&[], &[Len::Auto, Len::Star(1.0)]).child(head_g).child(scroll(self.scroll, list).bar(BAR, ui.hot == BAR || ui.pressed == BAR).row(1).max_h(self.list_max).named("ResultsScroll"))),
             );
 
         // row 4: the buttons
@@ -1336,7 +1368,8 @@ impl Content for BenchContent {
             .child(row0)
             .child(row1)
             .child(row2)
-            .child(results)
+            // the results cut at their row: never drawn over the buttons, however short the window
+            .child(panel().row(3).clip().shown(self.results_visible).named("ResultsRow").child(results))
             .child(row4);
         let root = grid(&[], &[Len::Px(46.0), Len::Star(1.0)]).child(title).child(body);
         border(Some(window_bg()), Some(WIN_BORDER), 1.0, 0.0, Th::default()).child(root)
@@ -1441,14 +1474,44 @@ impl Content for BenchContent {
         }
     }
 
-    fn wheel(&mut self, h: &mut Host, delta: i32, x: f64, y: f64) {
-        let over = h.last.as_ref().and_then(|t| t.find("ResultsScroll")).is_some_and(|e| e.rect.contains(x, y));
-        if over {
-            let (content, view) = h.last.as_ref().and_then(|t| t.find("ResultsScroll")).map(|e| e.extent).unwrap_or((0.0, 0.0));
-            let cur = h.last.as_ref().and_then(|t| t.find("ResultsScroll")).map(|e| if let Kind::Scroll { offset } = e.kind { offset } else { 0.0 }).unwrap_or(0.0);
-            self.scroll = (cur - delta as f64 / 120.0 * 48.0).clamp(0.0, (content - view).max(0.0));
+    /// The scroll bar: the thumb held to drag it, the track clicked pages up or down.
+    fn press(&mut self, h: &mut Host, id: u32, _x: f64, y: f64) {
+        if id != BAR {
+            return;
+        }
+        let Some(e) = h.last.as_ref().and_then(|t| t.find("ResultsScroll")) else { return };
+        let Some(t) = e.scroll_thumb() else { return };
+        self.grab = None;
+        if y < t.y {
+            self.scroll = (e.scroll_offset() - e.extent.1).max(0.0);
+        } else if y > t.b() {
+            self.scroll = (e.scroll_offset() + e.extent.1).min(e.scroll_max());
+        } else {
+            self.grab = Some(y - t.y);
+        }
+        h.invalidate();
+    }
+
+    fn drag(&mut self, h: &mut Host, id: u32, _x: f64, y: f64) {
+        let Some(g) = self.grab.filter(|_| id == BAR) else { return };
+        let Some(e) = h.last.as_ref().and_then(|t| t.find("ResultsScroll")) else { return };
+        let to = e.scroll_for_thumb(y - g);
+        if (to - e.scroll_offset()).abs() > 0.01 {
+            self.scroll = to;
             h.invalidate();
         }
+    }
+
+    /// The wheel anywhere over the results (the summary, the column names, the list) scrolls the list, three lines a
+    /// notch as WPF's ScrollViewer.
+    fn wheel(&mut self, h: &mut Host, delta: i32, x: f64, y: f64) {
+        let Some(t) = &h.last else { return };
+        if !t.find("ResultsPanel").is_some_and(|e| e.vis == Vis::Visible && e.rect.contains(x, y)) {
+            return;
+        }
+        let Some(e) = t.find("ResultsScroll") else { return };
+        self.scroll = (e.scroll_offset() - delta as f64 / 120.0 * 48.0).clamp(0.0, e.scroll_max());
+        h.invalidate();
     }
 
     /// A drive plugged in or removed: the drives are looked at again (a moment later Windows has it ready).
@@ -1518,10 +1581,13 @@ impl Content for BenchContent {
         crate::app::bench_closed();
     }
 
-    /// LayoutUpdated: the smallest height it can be dragged to.
+    /// LayoutUpdated: the smallest height it can be dragged to; is the list still at its end.
     fn after_paint(&mut self, h: &Host) {
         if !h.win.is_maximized() && !h.win.is_minimized() {
             self.update_min_height(h);
+        }
+        if let Some(e) = h.last.as_ref().and_then(|t| t.find("ResultsScroll")) {
+            self.follow = e.scroll_offset() >= e.scroll_max() - 1.0;
         }
     }
 }
