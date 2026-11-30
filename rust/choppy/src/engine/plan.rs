@@ -26,6 +26,8 @@ pub struct Plan {
     pub small_depth: i32,            // small files of a batch opened and read this many at once
     pub small_read_cached: bool,     // small files of a batch read through the Windows cache (tests; else past it)
     pub batch_writers: bool,         // the batches' files are written by all the workers at once (a fast drive takes them)
+    pub small_direct: bool,          // the batches' files are written past the Windows cache (straight to a hard disk)
+    pub batch_files: i32,            // files per batch at most
     pub tune_seconds: f64,           // length of one trial stretch
     pub tune_margin: f64,            // how much faster another way must be to take over
 }
@@ -55,6 +57,8 @@ impl Default for Plan {
             // within one hard disk 7.54 / 7.65, within each of two USB SSDs 2.23 / 2.31 and 2.45 / 2.73)
             small_read_cached: false,
             batch_writers: false,
+            small_direct: false,
+            batch_files: 1024,
             tune_seconds: 0.75,
             tune_margin: 1.03,
         }
@@ -96,11 +100,24 @@ impl Plan {
                 if self.can_tune { "; it measures and adds more when that is faster." } else { "." }
             );
         } else if self.one_usb {
-            s += "one file at a time, read and written at once in 8 MB pieces - a USB case stalls when much more is in flight.";
+            s += &format!(
+                "big files one at a time, read and written at once in 8 MB pieces - a USB case stalls when much more is in \
+                 flight; small files read in batches, then written {} at once.",
+                self.workers
+            );
         } else if self.batch_writers {
-            s += &format!("small files read in batches, in the order they sit on the disk, then written {} at once.", self.workers);
+            s += &format!(
+                "small files read in batches, in the order they sit on the disk, then written {} at once{}.",
+                self.workers,
+                if self.small_direct { ", straight to the disk" } else { "" }
+            );
         } else if self.workers <= 1 {
-            s += "one file at a time, in order - no seeking back and forth.";
+            s += if self.small_direct {
+                "one file at a time, in order - no seeking back and forth; small files read in batches, then written straight \
+                 to the disk."
+            } else {
+                "one file at a time, in order - no seeking back and forth."
+            };
         } else {
             s += &format!("{} small files at once.", self.workers);
         }
@@ -143,6 +160,14 @@ impl Plan {
             p.big_slots = 1;
             p.can_tune = files > 1;
             p.max_workers = 64; // a far NAS spends a fixed time per file: tuning may go on to 64 in flight
+            // from a share onto a hard disk: small files written past the Windows cache as they come - nothing waits in
+            // memory to be flushed onto the disk at the end (300 small files from the NAS onto a hard disk, three runs each,
+            // until all of it is on the disk: 1.91 s -> 1.48 s; a mixed folder 3.92 -> 3.19 s). Big files keep Windows' own
+            // copy: read through the pipeline (4 reads of 8 MB out) a 256 MB file took 6.74 s instead of 6.24
+            if src.is_some_and(|s| s.is_network()) && dst.is_some_and(|d| d.kind == DeviceKind::Hdd) {
+                p.small_direct = true;
+                p.pipe.align = 4096.max(dst.map_or(512, |d| d.sector));
+            }
             return p;
         }
         // the same ReFS volume (a Dev Drive): Windows' own copy clones the blocks, so a file of any size takes a moment
@@ -191,7 +216,14 @@ impl Plan {
             p.pipe.chunk = 8 << 20;
             p.pipe.slots = 4;
             p.pipe.read_depth = 1;
-            return aligned(p.with_small_batch(src));
+            // small files: each batch read 2 at once and written 8 at once through the Windows cache (1,000 small files
+            // within it, the same files five times each: one read and one writer at a time 1.28 s, 8 writers 0.96 s, 2
+            // reads 0.74 s, 4 reads 0.84 s with some runs 1.1 s; no reset)
+            p.workers = 8;
+            p.batch_writers = true;
+            let mut p = p.with_small_batch(src);
+            p.small_depth = 2;
+            return aligned(p);
         }
         if slow != DeviceKind::Unknown {
             // a spinning disk or USB stick hates seeking: one file at a time, in order
@@ -228,6 +260,18 @@ impl Plan {
                     p.batch_writers = true;
                 }
             }
+            // small files onto a hard disk: written past the Windows cache as they come - the disk sorts them in its own
+            // cache - instead of thousands of files flushed out of memory afterwards, each with its own trip to the file
+            // system's log; 4 at once from another drive. 1,000 small files from the NVMe, the same files three times each,
+            // until all of it is on the disk: through the cache 5.43 s / 6.36 s (two hard disks), past it 3.72 / 5.09, 4 at
+            // once 3.64 / 4.62; within one hard disk 8.72 -> 7.23 s
+            if dst.is_some_and(|d| d.kind == DeviceKind::Hdd) {
+                p.small_direct = true;
+                if !one_disk {
+                    p.workers = 4;
+                    p.batch_writers = true;
+                }
+            }
             // one disk at both ends: read a batch, then write it - not both at once (the heads would go back and forth every piece)
             p.pipe.phased = one_disk;
             // writing to a hard disk: pieces already read go out together (up to 128 MB), no gap for the platter to pass
@@ -256,6 +300,11 @@ impl Plan {
             // through the cache: the copy is done then, and the disk never waits on the cache while it reads.
             // No trials here: two disks swing more from one second to the next than the ways differ.
             if src_slow && dst_slow && !one_disk {
+                // small files: batches of 256, so one batch is read from the first disk while the last one is written to
+                // the other (1,000 small files from one hard disk to another: batches of 1,024 7.51 s, 256 6.21 s, 128
+                // 6.63 s; a mixed folder 7.29 / 7.14 / 7.10 s, v2.03 7.09 s). From a hard disk into an SSD the big batch
+                // stays: each batch is a sweep of the heads, and the writing hides nothing there (3.54 s, 256: 4.10 s)
+                p.batch_files = 256;
                 p.pipe.chunk = 2 << 20;
                 p.pipe.slots = 256;
                 p.pipe.read_depth = 4;
@@ -297,6 +346,12 @@ impl Plan {
             // a hard disk's speed swings over short stretches: longer trials, and another way must win by 8%
             p.tune_seconds = 2.0;
             p.tune_margin = 1.08;
+            // within a USB SSD known by its TRIM: small files read 4 at once, written 8 at once through the cache (1,000
+            // small files, the same files three times each: 1.23 s -> 0.72 s)
+            if by_trim {
+                p.workers = 8;
+                p.batch_writers = true;
+            }
             return aligned(p.with_small_batch(src));
         }
         p.kind = if dst.is_some_and(|d| d.kind == DeviceKind::Ssd) || src.is_some_and(|s| s.kind == DeviceKind::Ssd) {
@@ -341,9 +396,15 @@ impl Plan {
         self.small_batch = true;
         self.can_tune = false;
         self.max_workers = 4;
-        // read 4 at once from a hard disk or an SSD inside the PC; a USB drive, stick or disc one at a time, as before
-        if src.is_some_and(|s| matches!(s.kind, DeviceKind::Hdd | DeviceKind::Ssd | DeviceKind::Ram) && !s.on_usb) {
-            self.small_depth = 4;
+        // read 32 at once from a hard disk: small files lie all over a disk that has been in use (NTFS fills the holes
+        // between other files), and with many reads waiting the disk takes the nearest next (1,000 small files spread
+        // over a 4 TB disk into the NVMe, the same files three times each: 4 at once 3.95 s, 8 3.61 s, 32 3.38 s). 4 at
+        // once from an SSD, inside the PC or in a USB case (within a 10 Gbps USB SSD: one at a time 1.23 s, 4 at once
+        // 1.03 s); a USB stick, a USB hard disk or a disc one at a time, as before
+        match src {
+            Some(s) if s.kind == DeviceKind::Hdd && !s.on_usb => self.small_depth = 32,
+            Some(s) if matches!(s.kind, DeviceKind::Ssd | DeviceKind::Ram) => self.small_depth = 4,
+            _ => {}
         }
         self
     }

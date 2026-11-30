@@ -922,6 +922,10 @@ impl CopyJob {
         self.conflicts_left.store(scan.conflicts, SEQ);
         let mut plan = Plan::choose(&JobSpec::new(OpKind::Copy), self.src_vol(), self.dst_vol(), Some(&scan));
         let s = &self.spec;
+        if s.batch_writers > 0 && plan.small_batch {
+            plan.workers = s.batch_writers;
+            plan.batch_writers = s.batch_writers > 1;
+        }
         if s.force_workers > 0 {
             plan.workers = s.force_workers;
             plan.can_tune = false;
@@ -1551,10 +1555,10 @@ impl CopyJob {
         lock(&self.batch).as_ref().is_some_and(|b| i < b.end || b.at.contains_key(&(Arc::as_ptr(f) as usize)))
     }
 
-    /// Reads the small files from index i on (up to 256 MB, 1,024 files) into memory, in the order they sit on the
-    /// disk: the heads sweep once over the sources; then they are written through the cache, whose own writer puts
-    /// them out in one sweep while the next batch is read. Called with batch_fill held: one batch is read at a time,
-    /// and no big file starts meanwhile.
+    /// Reads the small files from index i on (up to 256 MB, Plan.batch_files files) into memory, in the order they sit
+    /// on the disk: the heads sweep once over the sources; then they are written (through the cache, whose own writer
+    /// puts them out in one sweep while the next batch is read, or straight to a hard disk). Called with batch_fill
+    /// held: one batch is read at a time, and no big file starts meanwhile.
     fn fill_batch(self: &Arc<Self>, i: usize) {
         // a big file still being copied by another writer has the disk to itself until it ends
         {
@@ -1592,7 +1596,8 @@ impl CopyJob {
         let mut picks: Vec<usize> = Vec::new();
         let mut listed: i64 = 0;
         let mut j = first;
-        while j < files.len() && picks.len() < 1024 {
+        let most = (if self.spec.batch_files > 0 { self.spec.batch_files } else { self.plan_get(|p| p.batch_files) }).max(1) as usize;
+        while j < files.len() && picks.len() < most {
             let f = &files[j];
             if !batchable(f) {
                 break; // a big one: the batch ends here
@@ -1701,14 +1706,18 @@ impl CopyJob {
             return Some(sys::ERROR_REQUEST_ABORTED);
         }
         let s = &self.spec;
-        // through the cache (measured on one disk: 67-69 MB/s, straight to the disk 51, Explorer 52-55): the cache's
-        // own writer puts many small files out in one sweep while the next batch is read
+        let (align, direct) = self.plan_get(|p| (4096.max(p.pipe.align), p.small_direct));
+        // into an SSD or a USB drive through the cache: the cache's own writer puts many small files out in one sweep
+        // while the next batch is read. Onto a hard disk past it (Plan.small_direct), from a buffer that starts on a
+        // sector (reads past the cache give one): the disk takes each file as it comes, in its own order, instead of
+        // thousands of files flushed out of memory afterwards (1,000 small files from the NVMe until all is on the disk:
+        // 5.43 s through the cache, 3.64 s past it; 2,000 tiny ones 5.18 s / 2.52 s)
         let cached = match s.small_mode.as_deref() {
-            None | Some("cached") | Some("batch") => true,
+            None => !(direct && (data.as_ptr() as usize).is_multiple_of(align as usize)),
+            Some("cached") | Some("batch") => true,
             Some("tiny") => f.size() < (64 << 10),
             _ => false,
         };
-        let align = 4096.max(self.plan_get(|p| p.pipe.align));
         let size = f.size();
         let rename_to = lock(&t.rename_to).clone();
         let w = big_copy::write_small(temp, data, size, align, f.ctime, f.mtime, f.attr, rename_to.as_ref(), cached, self.dest_local(), t.marked);
@@ -1786,11 +1795,21 @@ impl CopyJob {
         if self.canceled() || t.skip.load(SEQ) {
             return sys::ERROR_REQUEST_ABORTED;
         }
+        // onto a hard disk past the cache (Plan.small_direct): from a buffer that starts on a sector, with room for the
+        // sector padding (anywhere else as before, without a look at the plan)
+        let direct = self.dst_vol().is_some_and(|d| d.kind == DeviceKind::Hdd)
+            && !self.pipe_off_at_dest.load(SEQ)
+            && self.spec.engine.is_none()
+            && self.plan_get(|p| p.small_direct);
+        let align = if direct { 4096.max(self.plan_get(|p| p.pipe.align)) as usize } else { 1 };
         BUF.with(|b| {
             let mut buf = b.borrow_mut();
-            if buf.len() < size as usize {
-                buf.resize(size as usize, 0);
+            let room = (size as usize).div_ceil(align) * align + align - 1;
+            if buf.len() < room {
+                buf.resize(room, 0);
             }
+            let off = (align - buf.as_ptr() as usize % align) % align;
+            let buf = &mut buf[off..];
             let mut got = 0usize;
             while got < size as usize {
                 match sys::read(&hs, &mut buf[got..size as usize]) {
@@ -1806,7 +1825,7 @@ impl CopyJob {
             // the attributes Windows' own copy gave such a file before: read-only, hidden and system kept, archive added,
             // not-indexed left to the destination folder
             let attr = (f.attr & !sys::FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) | sys::FILE_ATTRIBUTE_ARCHIVE;
-            let w = big_copy::write_small(dst, &mut buf[..], size, 1, f.ctime, f.mtime, attr, None, true, true, true);
+            let w = big_copy::write_small(dst, buf, size, align as i32, f.ctime, f.mtime, attr, None, !direct, true, true);
             t.created.store(w.created, SEQ);
             if w.err != 0 {
                 return w.err;

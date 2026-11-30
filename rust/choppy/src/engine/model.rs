@@ -184,6 +184,8 @@ pub struct JobSpec {
     pub max_file_test: i64,              // tests: the destination takes no file bigger than this (as FAT32 does at 4 GB)
     pub small_depth: i32,                // tests: small files of a batch opened and read this many at once (0 = Adaptive)
     pub small_read: i32,                 // tests: small files of a batch read 1 = through the Windows cache, 0 = past it (-1 = Adaptive)
+    pub batch_writers: i32,              // tests: the batches' files written by this many at once (0 = Adaptive)
+    pub batch_files: i32,                // tests: files per batch at most (0 = Adaptive)
 }
 
 /// Guid.NewGuid().ToString("N").Substring(0, 12): the first 12 of its 32 lowercase hex digits.
@@ -231,6 +233,8 @@ impl Default for JobSpec {
             max_file_test: 0,
             small_depth: 0,
             small_read: -1,
+            batch_writers: 0,
+            batch_files: 0,
         }
     }
 }

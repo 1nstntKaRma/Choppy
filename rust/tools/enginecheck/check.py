@@ -331,6 +331,15 @@ def scenarios(drives):
             ('copy-hdd-ssd-resume', hd1, c, 'copy', ['--resume', '--policy', 'replace'], 'conflicts'),
             ('copy-hdd-ssd-verify', hd1, c, 'copy', ['--verify'], None),
             ('copy-one-hdd', hd1, hd1, 'copy', [], None),
+            # small files onto a hard disk written past the cache, 4 at once (v2.04); within one disk one at a time
+            ('copy-ssd-hdd-replace', c, hd1, 'copy', ['--policy', 'replace'], 'conflicts'),
+            ('copy-ssd-hdd-skip', c, hd1, 'copy', ['--policy', 'skip'], 'conflicts'),
+            ('copy-ssd-hdd-resume', c, hd1, 'copy', ['--resume', '--policy', 'replace'], 'conflicts'),
+            ('copy-ssd-hdd-verify', c, hd1, 'copy', ['--verify'], None),
+            ('copy-one-hdd-resume', hd1, hd1, 'copy', ['--resume', '--policy', 'replace'], 'conflicts'),
+            # a network share onto a hard disk: small files past the cache (v2.04), big ones Windows' own copy as before
+            ('copy-from-net-hdd', 'NET', hd1, 'copy', [], None),
+            ('copy-from-net-hdd-resume', 'NET', hd1, 'copy', ['--resume', '--policy', 'replace'], 'conflicts'),
             ('move-cross', c, hd1, 'move', ['--policy', 'keepboth'], 'conflicts'),
             ('move-resume', c, hd1, 'move', ['--resume', '--policy', 'replace'], 'conflicts'),
             ('move-verify', hd1, c, 'move', ['--verify'], None),
@@ -339,6 +348,13 @@ def scenarios(drives):
         s.append(('copy-hdd-hdd', hd1, hd2, 'copy', [], None))
     if usb:
         s += [('copy-ssd-usb', c, usb, 'copy', [], None), ('copy-one-usb', usb, usb, 'copy', [], None)]
+        # within a USB SSD: small files written 8 at once (v2.04); a hard disk into it and it into a hard disk
+        s += [('copy-one-usb-replace', usb, usb, 'copy', ['--policy', 'replace'], 'conflicts')]
+        if hd1:
+            s += [('copy-hdd-usb', hd1, usb, 'copy', [], None), ('copy-usb-hdd', usb, hd1, 'copy', [], None)]
+    # a USB SSD known only by its TRIM (E: here): within itself small files read 4 at once, written 8 at once (v2.04)
+    if 'E' in drives:
+        s += [('copy-one-trim', 'E', 'E', 'copy', [], None), ('copy-one-trim-resume', 'E', 'E', 'copy', ['--resume', '--policy', 'replace'], 'conflicts')]
     return s
 
 

@@ -197,6 +197,10 @@ pub fn self_test(out_file: Option<&WString>) -> i32 {
         "two hard disks unchanged",
         !two.pipe.phased && two.pipe.chunk == 2 << 20 && two.pipe.slots == 256 && two.pipe.read_depth == 4 && two.pipe.tail_after_read,
     );
+    check(
+        "two hard disks: small files in batches of 256 read 32 at once, written past the cache 4 at once",
+        two.small_batch && two.small_depth == 32 && two.small_direct && two.batch_writers && two.workers == 4 && two.batch_files == 256,
+    );
     // a hard disk into a fast drive: 1 MB reads, only 4 out at the disk at once, no trials; the other way round unchanged
     let hdd_to_ssd = Plan::choose(&copy, Some(&hdd1), Some(&ntfs), None);
     let ssd_to_hdd = Plan::choose(&copy, Some(&ntfs), Some(&hdd1), None);
@@ -212,23 +216,54 @@ pub fn self_test(out_file: Option<&WString>) -> i32 {
         "SSD into a hard disk unchanged",
         ssd_to_hdd.pipe.chunk == 32 << 20 && ssd_to_hdd.pipe.read_depth == 0 && ssd_to_hdd.pipe_ways.len() == 2,
     );
-    // small files from a hard disk into a fast drive: batches read 4 at once in disk order, written 8 at once; within one
-    // hard disk one writer
+    // small files from a hard disk into a fast drive: batches read 32 at once in disk order, written 8 at once through the
+    // cache; within one hard disk one writer, past the cache; from an SSD into a hard disk read 4 at once, written past
+    // the cache 4 at once
     check(
-        "hard disk into an SSD: small files in batches read 4 at once, written 8 at once",
-        hdd_to_ssd.small_batch && hdd_to_ssd.batch_writers && hdd_to_ssd.workers == 8 && hdd_to_ssd.small_depth == 4,
+        "hard disk into an SSD: small files in batches read 32 at once, written 8 at once",
+        hdd_to_ssd.small_batch && hdd_to_ssd.batch_writers && hdd_to_ssd.workers == 8 && hdd_to_ssd.small_depth == 32 && !hdd_to_ssd.small_direct,
     );
-    check("within one hard disk: one writer, batches read 4 at once", one.workers == 1 && !one.batch_writers && one.small_depth == 4);
-    // a USB SSD known only by its TRIM: within itself as before (32 MB batches read, then written, with trials, one
-    // file at a time); one that says it has no seek delay keeps the USB case's own way
+    check(
+        "within one hard disk: one writer past the cache, batches read 32 at once",
+        one.workers == 1 && !one.batch_writers && one.small_depth == 32 && one.small_direct,
+    );
+    check(
+        "SSD into a hard disk: small files read 4 at once, written past the cache 4 at once",
+        ssd_to_hdd.small_batch && ssd_to_hdd.small_depth == 4 && ssd_to_hdd.small_direct && ssd_to_hdd.batch_writers && ssd_to_hdd.workers == 4,
+    );
+    // a USB SSD known only by its TRIM: within itself big files as before (32 MB batches read, then written, with
+    // trials), small files read 4 at once and written 8 at once; one that says it has no seek delay keeps the USB case's
+    // own way, its small files read 2 at once and written 8 at once
     let trim = VolumeInfo { on_usb: true, ssd_by_trim: true, ..vol("vol:t", DeviceKind::Ssd, "NTFS", 4) };
     let tt = Plan::choose(&copy, Some(&trim), Some(&trim), None);
     check(
-        "USB SSD by TRIM within itself: batches read, then written",
-        !tt.one_usb && tt.pipe.phased && tt.pipe.chunk == 32 << 20 && !tt.pipe_ways.is_empty() && tt.workers == 1 && tt.small_depth == 1,
+        "USB SSD by TRIM within itself: batches read, then written; small files read 4 at once, written 8 at once",
+        !tt.one_usb
+            && tt.pipe.phased
+            && tt.pipe.chunk == 32 << 20
+            && !tt.pipe_ways.is_empty()
+            && tt.workers == 8
+            && tt.batch_writers
+            && tt.small_depth == 4
+            && !tt.small_direct,
     );
     let said = VolumeInfo { on_usb: true, ..vol("vol:s", DeviceKind::Ssd, "NTFS", 5) };
-    check("USB SSD that says so, within itself: its own way", Plan::choose(&copy, Some(&said), Some(&said), None).one_usb);
+    let su = Plan::choose(&copy, Some(&said), Some(&said), None);
+    check(
+        "USB SSD that says so, within itself: its own way, small files read 2 at once, written 8 at once",
+        su.one_usb && su.pipe.chunk == 8 << 20 && su.pipe.read_depth == 1 && su.workers == 8 && su.batch_writers && su.small_depth == 2 && !su.small_direct,
+    );
+    // a network share onto a hard disk: small files written past the cache, big ones by Windows' own copy; into an SSD as before
+    let share = VolumeInfo { kind: DeviceKind::Network, id: w(r"net:\\nas\share\"), ..Default::default() };
+    let n2h = Plan::choose(&copy, Some(&share), Some(&hdd1), None);
+    let n2s = Plan::choose(&copy, Some(&share), Some(&ntfs), None);
+    check(
+        "network share onto a hard disk: small files past the cache, big ones Windows' own copy",
+        n2h.network && n2h.small_direct && !n2h.pipeline && n2s.network && !n2s.small_direct && !n2s.pipeline,
+    );
+    // a USB stick or USB hard disk within itself: one file at a time, small files read one at a time, as before
+    let stick = Plan::choose(&copy, Some(&usb), Some(&usb), None);
+    check("USB stick within itself unchanged", stick.workers == 1 && !stick.batch_writers && stick.small_depth == 1 && !stick.small_direct);
     let fs = |f: Option<&str>| VolumeInfo { file_system: f.map(|s| s.to_string()), ..Default::default() };
     check(
         "FAT32 holds files up to 4 GB",

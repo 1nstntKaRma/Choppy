@@ -64,6 +64,8 @@ pub fn engine_option(args: &[WString], i: &mut usize, spec: &mut JobSpec) -> boo
         "--tail" => spec.tail_mb = int(&arg(args, i)),
         "--small-depth" => spec.small_depth = int(&arg(args, i)),
         "--small-read" => spec.small_read = if arg(args, i) == "cached" { 1 } else { 0 },
+        "--bwriters" => spec.batch_writers = int(&arg(args, i)),
+        "--bfiles" => spec.batch_files = int(&arg(args, i)),
         "--max-file" => {
             spec.max_file_test = netfmt::parse_long(&arg(args, i)).unwrap_or_else(|| panic!("Input string was not in a correct format."))
         }
