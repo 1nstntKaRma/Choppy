@@ -25,6 +25,7 @@ use crate::ui::bench_window::{self, BenchWindow};
 use crate::ui::conflict_window::{self, ConflictWindow, Incoming};
 use crate::ui::dialogs::{self, DialogWindow};
 use crate::ui::format;
+use crate::ui::history_window::{self, HistoryWindow};
 use crate::ui::host::Window;
 use crate::ui::main_window::{self, MainWindow};
 use crate::ui::settings_window::{self, SettingsWindow};
@@ -37,6 +38,7 @@ pub struct App {
     /// The copy windows: the main one first, then one per copy that runs beside another.
     pub mains: Vec<Rc<RefCell<MainWindow>>>,
     pub settings: Option<Rc<RefCell<SettingsWindow>>>,
+    pub history: Option<Rc<RefCell<HistoryWindow>>>,
     pub bench: Option<Rc<RefCell<BenchWindow>>>,
     pub conflict: Option<Rc<RefCell<ConflictWindow>>>,
     pub dialogs: Vec<Rc<RefCell<DialogWindow>>>,
@@ -222,6 +224,7 @@ pub fn run(args: &[WString], mutex: crate::sys::NamedMutex, pipe_name: &str, ele
             manager,
             mains: Vec::new(),
             settings: None,
+            history: None,
             bench: None,
             conflict: None,
             dialogs: Vec::new(),
@@ -690,6 +693,47 @@ pub fn bench_closed() {
     }));
 }
 
+// ================= copy history (Settings > Copy history) =================
+
+pub fn show_history(owner: Option<Win>) {
+    if let Some(w) = with(|a| a.history.clone()).flatten() {
+        if let Ok(w) = w.try_borrow() {
+            w.host.win.activate();
+        }
+        return;
+    }
+    if let Some(w) = history_window::create(owner) {
+        with(|a| a.history = Some(w));
+    }
+}
+
+pub fn history_closed() {
+    win::post_local(Box::new(|| {
+        with(|a| a.history = None);
+        maybe_exit();
+    }));
+}
+
+/// A copy ended (its record is on the disk) or the history was cleared: an open history window shows it.
+pub fn history_changed() {
+    win::post_local(Box::new(|| {
+        if let Some(w) = with(|a| a.history.clone()).flatten()
+            && let Ok(mut w) = w.try_borrow_mut()
+        {
+            let Window { host, c } = &mut *w;
+            if !host.closed {
+                c.reload(host);
+            }
+        }
+    }));
+}
+
+/// The history's Retry: the failed files of that copy, copied again.
+pub fn retry_from_history(spec: JobSpec) {
+    manager().enqueue(spec);
+    show_main(true);
+}
+
 // ================= "Shut down" when the copies are done =================
 
 thread_local! {
@@ -742,14 +786,14 @@ fn power_off() {
 /// Exits when nothing is left to do (not in tray mode).
 pub fn maybe_exit() {
     // no window left: the texts laid out for them go too (a Choppy in the tray waits small)
-    if with(|a| a.mains.is_empty() && a.settings.is_none() && a.bench.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
+    if with(|a| a.mains.is_empty() && a.settings.is_none() && a.history.is_none() && a.bench.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
         gfx().forget_texts();
     }
     let quit = with(|a| {
         if a.resident || a.manager.busy() {
             return false;
         }
-        if !a.mains.is_empty() || a.settings.is_some() || a.bench.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
+        if !a.mains.is_empty() || a.settings.is_some() || a.history.is_some() || a.bench.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
             return false;
         }
         if a.hook.is_some() && !a.quit_requested {

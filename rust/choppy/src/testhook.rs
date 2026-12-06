@@ -123,6 +123,7 @@ fn run(line: &str) -> String {
             let ok = match what {
                 "conflict" => shot(crate::app::with(|a| a.conflict.clone()).flatten(), &file),
                 "settings" => shot(crate::app::with(|a| a.settings.clone()).flatten(), &file),
+                "history" => shot(crate::app::with(|a| a.history.clone()).flatten(), &file),
                 "dialog" => shot(crate::app::top_dialog(), &file),
                 "benchmark" => shot(crate::app::with(|a| a.bench.clone()).flatten(), &file),
                 // "main#2": the second copy window (a copy beside another)
@@ -196,6 +197,29 @@ fn run(line: &str) -> String {
                 s.host.close();
             }
             "ok".into()
+        }
+        "history" => {
+            // "history open" (from Settings), "history list", "history press retry 2|clear", "history close"
+            let a = arg.trim();
+            if a == "open" {
+                crate::app::show_history(crate::app::settings_win());
+                return "ok".into();
+            }
+            let Some(w) = crate::app::with(|a| a.history.clone()).flatten() else { return "history not open".into() };
+            let Ok(mut w) = w.try_borrow_mut() else { return "busy".into() };
+            let Window { host, c } = &mut *w;
+            if a == "list" {
+                return c.summary_for_test();
+            }
+            if a == "close" {
+                host.close();
+                return "ok".into();
+            }
+            if let Some(what) = a.strip_prefix("press ") {
+                c.press_for_test(host, what.trim());
+                return "ok".into();
+            }
+            "unknown history command".into()
         }
         "benchmark" => {
             if arg.trim() == "open" {

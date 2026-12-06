@@ -215,7 +215,6 @@ fn civil(z: i64) -> (i32, u32, u32) {
     ((if m <= 2 { y + 1 } else { y }) as i32, m, d)
 }
 
-#[cfg(test)]
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
     let era = y.div_euclid(400);
@@ -241,6 +240,21 @@ pub fn date(w: Option<&When>) -> String {
     match w {
         None => "unknown".into(),
         Some(w) => format!("{} {} {}, {}", w.day, MONTHS[(w.month as usize).clamp(1, 12) - 1], w.year, time_text(w)),
+    }
+}
+
+/// "Today, 14:14", "Yesterday, 9:05", "21 Nov, 14:14" (this year), "21 Nov 2025, 14:14".
+pub fn when(w: &When, now: &When) -> String {
+    let (d, n) = (days_from_civil(w.year, w.month, w.day), days_from_civil(now.year, now.month, now.day));
+    let t = time_text(w);
+    if d == n {
+        format!("Today, {t}")
+    } else if d == n - 1 {
+        format!("Yesterday, {t}")
+    } else if w.year == now.year {
+        format!("{} {}, {t}", w.day, MONTHS[(w.month as usize).clamp(1, 12) - 1])
+    } else {
+        date(Some(w))
     }
 }
 

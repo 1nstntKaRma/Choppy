@@ -8,6 +8,7 @@ pub mod conflict_window;
 pub mod controls;
 pub mod dialogs;
 pub mod format;
+pub mod history_window;
 pub mod host;
 pub mod kit;
 pub mod layout;

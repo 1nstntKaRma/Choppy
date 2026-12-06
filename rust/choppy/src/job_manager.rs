@@ -294,6 +294,12 @@ impl JobManager {
         if job.phase() != JobPhase::Failed {
             journal::remove(&job.spec);
         }
+        let d = self.dispatch.clone();
+        crate::history::record(job, move || {
+            if let Some(d) = d {
+                d(Box::new(crate::app::history_changed));
+            }
+        });
         {
             let mut g = lock(&self.gate);
             g.finished.push(job.clone());

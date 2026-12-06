@@ -42,6 +42,7 @@ const UPD_EVERY: u32 = 24;
 const UPD_AFTER_VALUE: u32 = 25;
 const UPD_EVERY_VALUE: u32 = 26;
 const UPD_LABEL: u32 = 27;
+const HISTORY: u32 = 28;
 
 /// The update label's glow: a frame about every 50 ms (~20 a second: the glow is slow and soft, and each frame
 /// draws the whole window).
@@ -563,7 +564,14 @@ impl Content for SettingsContent {
         sp.push(
             grid(&[Len::Px(NAME_COL), Len::Star(1.0), Len::Auto], &[])
                 .m(0.0, 14.0, 0.0, 0.0)
-                .child(link(LOGS, "Logs folder").m(-6.0, 0.0, 0.0, 0.0).left().vcenter())
+                .child(
+                    hstack()
+                        .m(-6.0, 0.0, 0.0, 0.0)
+                        .left()
+                        .vcenter()
+                        .child(link(HISTORY, "History").tip("The last 100 copies: where they went, how they ended, Retry for failed files"))
+                        .child(link(LOGS, "Logs folder").m(2.0, 0.0, 0.0, 0.0)),
+                )
                 .child(
                     hstack()
                         .col(1)
@@ -637,6 +645,7 @@ impl Content for SettingsContent {
                 win::shell_open("explorer.exe", Some(&format!("\"{}\"", d.display())));
             }
             ABOUT => crate::ui::dialogs::about(Some(h.win)),
+            HISTORY => crate::app::show_history(Some(h.win)),
             UPD_CHECK => {
                 self.update_check = !self.update_check;
                 self.changed();

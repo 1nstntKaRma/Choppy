@@ -10,6 +10,7 @@ mod cli;
 mod engine;
 mod explorer;
 mod guard;
+mod history;
 mod instance;
 mod job_manager;
 mod sys; // the one module with unsafe code (it allows it itself)
