@@ -43,9 +43,10 @@ const UPD_AFTER_VALUE: u32 = 25;
 const UPD_EVERY_VALUE: u32 = 26;
 const UPD_LABEL: u32 = 27;
 
-/// The update label's glow: a frame about every 33 ms (WM_TIMER rounds it to the 15.6 ms tick: ~32 a second).
+/// The update label's glow: a frame about every 50 ms (~20 a second: the glow is slow and soft, and each frame
+/// draws the whole window).
 const T_GLOW: usize = T_USER + 1;
-const GLOW_MS: u32 = 33;
+const GLOW_MS: u32 = 50;
 /// One full glow every 2 s, between 30 % and 100 %.
 const GLOW_PERIOD: f64 = 2.0;
 
