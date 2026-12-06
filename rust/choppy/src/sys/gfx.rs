@@ -243,6 +243,14 @@ impl Gfx {
     /// are given at drawing). It is kept from its second time on, so the numbers that change every refresh don't
     /// pile up.
     pub fn text(&self, runs: &[(&str, Font, Argb)], o: &TextOpts, scale: f64) -> Text {
+        if let Some(marked) = path_marks(runs) {
+            let runs: Vec<(&str, Font, Argb)> = marked.iter().zip(runs).map(|(s, r)| (s.as_str(), r.1, r.2)).collect();
+            return self.text_kept(&runs, o, scale);
+        }
+        self.text_kept(runs, o, scale)
+    }
+
+    fn text_kept(&self, runs: &[(&str, Font, Argb)], o: &TextOpts, scale: f64) -> Text {
         let key = TextKey::new(runs, o, scale);
         let had = self.texts.borrow_mut().get(&key);
         if let Some(Some(mut t)) = had {
@@ -652,6 +660,20 @@ impl Target {
     pub fn clear(&self, c: Argb) {
         unsafe { self.rt.Clear(Some(&color(c))) };
     }
+}
+
+/// A path with right-to-left names in it (Hebrew, Arabic): a left-to-right mark (U+200E, no width, nothing drawn)
+/// after every "\". Without it the bidi rules join neighbouring right-to-left names - and a number after them -
+/// into one right-to-left stretch and show the folders backwards: "Backups\בלנסגולן - עוסק פטור\הוצאות\2026" came
+/// out as "Backups\2026\הוצאות\בלנסגולן - עוסק פטור". With it the folders stay in the path's order, each name read
+/// in its own direction. None = nothing to mark (no "\" or no right-to-left letter: the text stays as it is).
+fn path_marks(runs: &[(&str, Font, Argb)]) -> Option<Vec<String>> {
+    let rtl = |c: char| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF);
+    let slash = runs.iter().any(|r| r.0.contains('\\'));
+    if !slash || !runs.iter().any(|r| r.0.chars().any(rtl)) {
+        return None;
+    }
+    Some(runs.iter().map(|r| r.0.replace('\\', "\\\u{200E}")).collect())
 }
 
 /// What a laid-out text is made from, all but the colors: the runs' words and fonts, the options, the scale.
