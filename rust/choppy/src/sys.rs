@@ -4,8 +4,10 @@
 
 mod bench;
 mod device;
+pub mod dirlist;
 pub mod drag;
 mod file;
+pub mod force;
 pub mod gfx;
 mod hook;
 mod io;

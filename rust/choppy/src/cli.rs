@@ -11,6 +11,7 @@ mod diag;
 mod install;
 mod job;
 mod plan_dump;
+mod sizeup_scan;
 pub mod selftest;
 mod usb;
 mod where_;
@@ -33,6 +34,8 @@ pub fn run(args: &[WString]) -> i32 {
             "--where" => where_::where_(args.get(1)),
             "--diag" => diag::diag(args),
             "--install" => install::install(),
+            "--sizeup-scan" => sizeup_scan::sizeup_scan(args),
+            "--force-delete" => crate::sizeup::force::cli(args),
             _ => {
                 eprintln!("not ported yet: {first}");
                 1

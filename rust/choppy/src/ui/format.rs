@@ -243,6 +243,23 @@ pub fn date(w: Option<&When>) -> String {
     }
 }
 
+/// How far local time is from UTC now (100 ns units): Size up's Modified column turns millions of file times into
+/// days without asking Windows for each.
+pub fn local_offset() -> i64 {
+    let now = crate::sys::now_file_time();
+    let Some(t) = crate::sys::file_time_to_local(now) else { return 0 };
+    let local = (days_from_civil(t.year as i32, t.month as u32, t.day as u32) + 134774) * 864_000_000_000
+        + (t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64) * 10_000_000
+        + t.millisecond as i64 * 10_000;
+    // to the nearest minute (the zones are whole minutes apart)
+    ((local - now) as f64 / 600_000_000.0).round() as i64 * 600_000_000
+}
+
+/// "21 Nov 2026" (Size up's Modified column).
+pub fn day(w: &When) -> String {
+    format!("{} {} {}", w.day, MONTHS[(w.month as usize).clamp(1, 12) - 1], w.year)
+}
+
 /// "Today, 14:14", "Yesterday, 9:05", "21 Nov, 14:14" (this year), "21 Nov 2025, 14:14".
 pub fn when(w: &When, now: &When) -> String {
     let (d, n) = (days_from_civil(w.year, w.month, w.day), days_from_civil(now.year, now.month, now.day));

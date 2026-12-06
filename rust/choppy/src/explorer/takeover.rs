@@ -1,6 +1,6 @@
 //! Windows integration, per user (HKCU) - no admin rights, nothing machine-wide (Takeover).
-//!  - Right-click "Paste with Choppy": always there while Choppy is installed (the installed copy registers it;
-//!    uninstall removes it).
+//!  - Right-click "Paste with Choppy" and "Size up with Choppy" (folders, a folder's background, drives): always there
+//!    while Choppy is installed (the installed copy registers them; uninstall removes them).
 //!  - "Default file manager" (set): ON = Ctrl+V of files in Explorer goes to Choppy (tray copy with the keyboard hook,
 //!    started with Windows). Only one copier may take Ctrl+V: Ultracopier is closed and its startup entry is parked in
 //!    Choppy's settings. OFF = Windows is left alone (Ultracopier's entry is put back); Choppy then works only through
@@ -14,6 +14,8 @@ use crate::wstr::WString;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VERB_NAME: &str = "ChoppyPaste";
+/// right-click "Size up with Choppy" (2.07): what fills that folder or drive
+const SIZEUP_VERB: &str = "ChoppySizeUp";
 const VERB_PARENTS: [&str; 3] =
     [r"Software\Classes\Directory\Background\shell", r"Software\Classes\Directory\shell", r"Software\Classes\Drive\shell"];
 
@@ -176,6 +178,9 @@ fn write_verbs() -> Result<(), String> {
         )?;
         let arg = if parent.contains("Background") { "%V" } else { "%1" };
         set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" paste \"{arg}\""))])?;
+        let k = key(&format!(r"{parent}\{SIZEUP_VERB}"));
+        set_values(&k, &[("MUIVerb", "Size up with Choppy".into()), ("Icon", format!("\"{exe}\",0"))])?;
+        set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" --sizeup \"{arg}\""))])?;
     }
     Ok(())
 }
@@ -183,6 +188,7 @@ fn write_verbs() -> Result<(), String> {
 fn remove_verbs() {
     for parent in VERB_PARENTS {
         let _ = sys::reg_delete_tree(&key(&format!(r"{parent}\{VERB_NAME}")));
+        let _ = sys::reg_delete_tree(&key(&format!(r"{parent}\{SIZEUP_VERB}")));
     }
 }
 

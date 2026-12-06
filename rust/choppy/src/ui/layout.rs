@@ -194,6 +194,10 @@ impl El {
         self.min_w = v;
         self
     }
+    pub fn max_w(mut self, v: f64) -> El {
+        self.max_w = v;
+        self
+    }
     pub fn max_h(mut self, v: f64) -> El {
         self.max_h = v;
         self

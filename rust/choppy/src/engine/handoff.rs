@@ -25,7 +25,7 @@ pub fn is_admin() -> bool {
 /// Administrator copy, very first thing: an elevated start gets a fresh environment, so test mode (scratch data
 /// folder, test hook, windows off-screen) comes along in the record instead.
 pub fn prepare(args: &[WString]) {
-    if args.len() < 2 || !args[0].eq_str(ARG) {
+    if args.len() < 2 || !(args[0].eq_str(ARG) || args[0].eq_str(crate::sizeup::force::ARG)) {
         return;
     }
     let record = PathBuf::from(args[1].to_os());
@@ -81,12 +81,12 @@ fn io_text(e: &std::io::Error) -> String {
 /// The record's SHA-256. It goes on the administrator copy's command line: the record sits in the user's own folder,
 /// so anything running as the user could change it - the administrator copy runs only the record the user's Choppy
 /// wrote.
-fn fingerprint(record: &Path) -> std::io::Result<String> {
+pub(crate) fn fingerprint(record: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(record)?;
     Ok(sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn genuine(record: &Path, fingerprint_arg: Option<String>) -> bool {
+pub(crate) fn genuine(record: &Path, fingerprint_arg: Option<String>) -> bool {
     let Some(fp) = fingerprint_arg.filter(|f| !f.is_empty()) else { return false };
     record.is_file() && fingerprint(record).is_ok_and(|mine| mine == fp.trim().to_lowercase())
 }
@@ -354,7 +354,7 @@ fn write_result_file(j: &CopyJob) -> std::io::Result<()> {
 // ================= files =================
 
 /// "<record>" + ext (the extension is added to the whole name).
-fn with_ext(record: &Path, ext: &str) -> PathBuf {
+pub(crate) fn with_ext(record: &Path, ext: &str) -> PathBuf {
     let mut s = record.as_os_str().to_owned();
     s.push(ext);
     PathBuf::from(s)
@@ -371,7 +371,7 @@ fn one_line(s: &str) -> String {
 
 /// Written next to it, then put in its place (File.Replace, or File.Move the first time). UTF-8 with a byte order
 /// mark (Encoding.UTF8).
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = with_ext(path, ".tmp");
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(text.as_bytes());
@@ -392,7 +392,7 @@ fn read_small(path: &Path) -> Option<String> {
 }
 
 /// "key=value" lines (keys in any case: stored lower case).
-fn read_map(path: &Path) -> Option<HashMap<String, String>> {
+pub(crate) fn read_map(path: &Path) -> Option<HashMap<String, String>> {
     let text = read_small(path)?;
     let mut d = HashMap::new();
     for line in text.split('\n') {

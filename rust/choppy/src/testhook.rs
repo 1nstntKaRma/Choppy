@@ -126,6 +126,8 @@ fn run(line: &str) -> String {
                 "history" => shot(crate::app::with(|a| a.history.clone()).flatten(), &file),
                 "dialog" => shot(crate::app::top_dialog(), &file),
                 "benchmark" => shot(crate::app::with(|a| a.bench.clone()).flatten(), &file),
+                "sizeup" => shot(crate::app::with(|a| a.sizeup.clone()).flatten(), &file),
+                "menu" => crate::ui::popup_menu::shot(&file),
                 // "main#2": the second copy window (a copy beside another)
                 w if w.starts_with("main#") => shot(nth_main(&w[5..]), &file),
                 _ => shot(crate::app::main_window(), &file),
@@ -220,6 +222,31 @@ fn run(line: &str) -> String {
                 return "ok".into();
             }
             "unknown history command".into()
+        }
+        "sizeup" => {
+            // "sizeup open [C:\x|D:\]" (the start page without places), then "sizeup state|rows|click ...|key 28|menu|scan ...|home|close"
+            let a = arg.trim();
+            if a == "open" || a.starts_with("open ") {
+                let roots: Vec<crate::wstr::WString> = a[4..].split('|').map(|s| crate::wstr::WString::from(s.trim())).filter(|s| !s.is_empty()).collect();
+                crate::app::show_sizeup((!roots.is_empty()).then_some(roots));
+                return "ok".into();
+            }
+            let Some(w) = crate::app::with(|a| a.sizeup.clone()).flatten() else { return "sizeup not open".into() };
+            let Ok(mut w) = w.try_borrow_mut() else { return "busy".into() };
+            let Window { host, c } = &mut *w;
+            if a == "close" {
+                host.close();
+                return "ok".into();
+            }
+            c.for_test(host, a)
+        }
+        "menu" => {
+            // the right-click menu: "menu items", "menu pick Copy path"
+            let a = arg.trim();
+            if let Some(l) = a.strip_prefix("pick ") {
+                return crate::ui::popup_menu::pick_for_test(l.trim());
+            }
+            crate::ui::popup_menu::items_for_test()
         }
         "benchmark" => {
             if arg.trim() == "open" {

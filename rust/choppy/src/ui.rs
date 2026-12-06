@@ -13,7 +13,9 @@ pub mod host;
 pub mod kit;
 pub mod layout;
 pub mod main_window;
+pub mod popup_menu;
 pub mod settings_window;
+pub mod sizeup_window;
 pub mod theme;
 pub mod tray_menu;
 

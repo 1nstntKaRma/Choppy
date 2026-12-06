@@ -239,3 +239,152 @@ pub fn shell_window_counts() -> (Option<i32>, Option<i32>) {
         (a, b)
     }
 }
+
+// ---------- Size up's actions ----------
+
+/// The folder picker (IFileOpenDialog with FOS_PICKFOLDERS, modal on `owner`): the folder chosen, None when closed.
+pub fn pick_folder(owner: isize, title: &str) -> Option<WString> {
+    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog};
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let o = d.GetOptions().ok()?;
+        d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let _ = d.SetTitle(&HSTRING::from(title));
+        d.Show((owner != 0).then_some(HWND(owner as *mut _))).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = WString::from_units(p.as_wide().to_vec());
+        CoTaskMemFree(Some(p.0 as *const _));
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Explorer's Properties of a file or folder (modeless: it has its own window).
+pub fn properties(owner: isize, path: &WString) -> bool {
+    use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+    let p = path.to_wide_z();
+    unsafe { SHObjectProperties((owner != 0).then_some(HWND(owner as *mut _)), SHOP_FILEPATH, PCWSTR(p.as_ptr()), PCWSTR::null()).as_bool() }
+}
+
+/// An Explorer window at the item's folder with the item selected (an open one is reused when it shows that
+/// folder); explorer.exe /select when the shell can't.
+pub fn show_in_explorer(path: &WString) -> bool {
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let p = path.to_wide_z();
+    let ok = unsafe {
+        let pidl = ILCreateFromPathW(PCWSTR(p.as_ptr()));
+        if pidl.is_null() {
+            false
+        } else {
+            let r = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+            ILFree(Some(pidl));
+            r
+        }
+    };
+    ok || crate::sys::win::shell_open("explorer.exe", Some(&format!("/select,\"{}\"", path.to_string_lossy())))
+}
+
+/// The folders force delete never takes (Windows', the programs', every user's profile and main folders): each with
+/// what it is.
+pub fn protected_folders() -> Vec<(WString, &'static str)> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_CommonStartMenu, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures,
+        FOLDERID_ProgramData, FOLDERID_ProgramFilesCommon, FOLDERID_ProgramFilesCommonX86, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+        FOLDERID_Profile, FOLDERID_Public, FOLDERID_StartMenu, FOLDERID_Startup, FOLDERID_UserProfiles, FOLDERID_Videos, FOLDERID_Windows,
+    };
+    fn get(id: &GUID) -> Option<WString> {
+        unsafe {
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+            let s = WString::from_units(p.as_wide().to_vec());
+            CoTaskMemFree(Some(p.0 as *const _));
+            (!s.is_empty()).then_some(s)
+        }
+    }
+    let mut out: Vec<(WString, &'static str)> = Vec::new();
+    let mut add = |p: Option<WString>, why: &'static str| {
+        if let Some(p) = p {
+            out.push((p, why));
+        }
+    };
+    let win = get(&FOLDERID_Windows);
+    add(win.clone(), "Windows itself");
+    if let Some(w) = &win {
+        for s in [
+            "System32", "SysWOW64", "SysArm32", "WinSxS", "SystemApps", "servicing", "Boot", "Fonts", "INF", "assembly", "Microsoft.NET",
+            "SystemResources", "ImmersiveControlPanel", "Resources", "ShellExperiences", "PolicyDefinitions", "Globalization", "System",
+            "Setup", "bcastdvr", "Containers",
+        ] {
+            add(Some(crate::engine::paths::combine(w, &WString::from(s))), "a part of Windows");
+        }
+        if w.len() >= 3 {
+            let drive = w.slice(0, 3);
+            for s in ["Boot", "Recovery", "EFI"] {
+                add(Some(drive.clone() + s), "a part of Windows");
+            }
+        }
+    }
+    for id in [&FOLDERID_ProgramFilesX64, &FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFiles] {
+        add(get(id), "the Program Files folder");
+    }
+    for id in [&FOLDERID_ProgramFilesCommon, &FOLDERID_ProgramFilesCommonX86] {
+        add(get(id), "a folder every program uses");
+    }
+    add(get(&FOLDERID_ProgramFilesX64).or_else(|| get(&FOLDERID_ProgramFiles)).map(|p| p + r"\WindowsApps"), "the folder of all Store apps");
+    add(get(&FOLDERID_ProgramData), "the ProgramData folder");
+    let users = get(&FOLDERID_UserProfiles);
+    add(users.clone(), "the folder of all users");
+    add(get(&FOLDERID_Public), "a user profile");
+    if let Some(u) = &users
+        && let Ok(rd) = std::fs::read_dir(u.to_os())
+    {
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                add(Some(WString::from_os(e.path().as_os_str())), "a user's whole profile");
+            }
+        }
+    }
+    add(get(&FOLDERID_Profile), "a user's whole profile");
+    for id in [
+        &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos, &FOLDERID_RoamingAppData,
+        &FOLDERID_LocalAppData, &FOLDERID_StartMenu, &FOLDERID_Startup, &FOLDERID_CommonStartMenu, &FOLDERID_PublicDesktop, &FOLDERID_Downloads,
+    ] {
+        add(get(id), "a main Windows folder of the user");
+    }
+    out
+}
+
+/// Sends files and folders to the Recycle Bin, as Explorer's Delete does, without its window: no question, no
+/// progress, no error box - only Windows' own warning when something can't go to the Recycle Bin (too big, a network
+/// drive) and would be deleted for good. Runs on a thread of its own (COM). Err = the COM error's message.
+pub fn recycle(owner: isize, paths: &[WString]) -> Result<(), String> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{FILEOPERATION_FLAGS, FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName};
+    // FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE
+    const FLAGS: u32 = 0x0004 | 0x0010 | 0x0040 | 0x0400 | 0x4000 | 0x0008_0000;
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy()).collect();
+    std::thread::spawn(move || unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = (|| -> windows::core::Result<()> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            op.SetOperationFlags(FILEOPERATION_FLAGS(FLAGS))?;
+            if owner != 0 {
+                op.SetOwnerWindow(HWND(owner as *mut _))?;
+            }
+            for p in &paths {
+                let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(p.as_str()), None)?;
+                op.DeleteItem(&item, None)?;
+            }
+            op.PerformOperations()
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        r.map_err(|e| {
+            let m = e.message();
+            if m.is_empty() { format!("0x{:08X}", e.code().0) } else { m }
+        })
+    })
+    .join()
+    .unwrap_or_else(|_| Err("Windows' delete stopped".into()))
+}

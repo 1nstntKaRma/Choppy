@@ -33,6 +33,10 @@ pub trait Content {
     fn press(&mut self, _h: &mut Host, _id: u32, _x: f64, _y: f64) {}
     /// The mouse moved while a control is held (a scroll bar's thumb dragged).
     fn drag(&mut self, _h: &mut Host, _id: u32, _x: f64, _y: f64) {}
+    /// The second press of a double click on a control (right after its `press`).
+    fn double_click(&mut self, _h: &mut Host, _id: u32, _x: f64, _y: f64) {}
+    /// The mouse moved over the window (DIPs; Size up's rings follow it).
+    fn mouse_move(&mut self, _h: &mut Host, _x: f64, _y: f64) {}
     /// A key before the host's own handling; true = handled.
     fn key(&mut self, _h: &mut Host, _vk: u16) -> bool {
         false
@@ -493,6 +497,7 @@ impl Host {
                     self.invalidate();
                 }
                 self.track_tip(x, y);
+                c.mouse_move(self, x, y);
                 false
             }
             Ev::MouseLeave => {
@@ -526,6 +531,9 @@ impl Host {
                     self.ui.caret_on = true;
                 } else {
                     c.press(self, hit.id, x, y);
+                    if dbl {
+                        c.double_click(self, hit.id, x, y);
+                    }
                 }
                 self.invalidate();
                 true

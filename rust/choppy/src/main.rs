@@ -13,6 +13,7 @@ mod guard;
 mod history;
 mod instance;
 mod job_manager;
+mod sizeup;
 mod sys; // the one module with unsafe code (it allows it itself)
 mod testhook;
 mod ui;
@@ -52,7 +53,7 @@ fn main() {
     let first = args.first().map(|a| a.to_string_lossy()).unwrap_or_default();
     if matches!(
         first.as_str(),
-        "--cli" | "--selftest" | "--where" | "--usb" | "--benchmark" | "--shellcopy" | "--plan-dump" | "--benchcopy" | "--diag" | "--install"
+        "--cli" | "--selftest" | "--where" | "--usb" | "--benchmark" | "--shellcopy" | "--plan-dump" | "--benchcopy" | "--diag" | "--install" | "--sizeup-scan" | "--force-delete"
     ) {
         std::process::exit(cli::run(&args));
     }

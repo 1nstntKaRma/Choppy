@@ -29,6 +29,7 @@ use crate::ui::history_window::{self, HistoryWindow};
 use crate::ui::host::Window;
 use crate::ui::main_window::{self, MainWindow};
 use crate::ui::settings_window::{self, SettingsWindow};
+use crate::ui::sizeup_window::{self, SizeupWindow};
 use crate::ui::tray_menu;
 use crate::wstr::WString;
 
@@ -40,6 +41,7 @@ pub struct App {
     pub settings: Option<Rc<RefCell<SettingsWindow>>>,
     pub history: Option<Rc<RefCell<HistoryWindow>>>,
     pub bench: Option<Rc<RefCell<BenchWindow>>>,
+    pub sizeup: Option<Rc<RefCell<SizeupWindow>>>,
     pub conflict: Option<Rc<RefCell<ConflictWindow>>>,
     pub dialogs: Vec<Rc<RefCell<DialogWindow>>>,
     pub tray: bool,
@@ -226,6 +228,7 @@ pub fn run(args: &[WString], mutex: crate::sys::NamedMutex, pipe_name: &str, ele
             settings: None,
             history: None,
             bench: None,
+            sizeup: None,
             conflict: None,
             dialogs: Vec::new(),
             tray: false,
@@ -401,6 +404,11 @@ pub fn handle_args(args: &[WString]) {
             }
         }
         "paste" => paste_into(args.get(1), "Right-click"),
+        // Explorer's "Size up with Choppy" (a folder, a drive, the folder a window shows), or the start page
+        "--sizeup" => {
+            let roots: Vec<WString> = args[1..].iter().filter(|a| !a.is_white_space()).map(sizeup_root).collect();
+            show_sizeup((!roots.is_empty()).then_some(roots));
+        }
         "--resume" => offer_resume(),
         "--takeover" => {
             let on = args.get(1).is_some_and(|a| a.eq_ignore_case_str("on"));
@@ -435,9 +443,23 @@ pub fn handle_args(args: &[WString]) {
                 crate::update::failed(&a1);
             }
         }
-        _ => show_settings(None),
+        // Choppy opened by itself (the Start menu, the tray's Show Choppy with no copy): its start page
+        _ => show_sizeup(None),
     }
     maybe_exit();
+}
+
+/// "C:" (a drive as Explorer's %V can give it) is the drive's top folder, not the current folder on it.
+fn sizeup_root(a: &WString) -> WString {
+    let t = a.trim().trim_end_char('"');
+    let u = t.units();
+    if u.len() == 2 && u[1] == b':' as u16 {
+        let mut w = t.clone();
+        w.push_str("\\");
+        return w;
+    }
+    // a relative path (the command line) from the current folder
+    std::path::absolute(t.to_os()).map(|p| WString::from_os(p.as_os_str())).unwrap_or(t)
 }
 
 fn new_spec(op: OpKind, sources: &[WString], dest: &WString, origin: &str) -> Option<JobSpec> {
@@ -701,6 +723,46 @@ pub fn bench_closed() {
     }));
 }
 
+// ================= Size up =================
+
+/// The Size up window: scanning `roots`, or its start page (None). One window: a new scan replaces the last one.
+pub fn show_sizeup(roots: Option<Vec<WString>>) {
+    if let Some(w) = with(|a| a.sizeup.clone()).flatten() {
+        if let Ok(mut m) = w.try_borrow_mut() {
+            let Window { host, c } = &mut *m;
+            if let Some(r) = roots.filter(|r| !r.is_empty()) {
+                c.start(host, r);
+            }
+            if host.win.is_minimized() {
+                host.win.restore();
+            }
+            host.win.activate();
+            win::foreground(host.win);
+        }
+        return;
+    }
+    if let Some(w) = sizeup_window::create(roots) {
+        with(|a| a.sizeup = Some(w));
+    }
+}
+
+pub fn sizeup_closed() {
+    win::post_local(Box::new(|| {
+        with(|a| a.sizeup = None);
+        maybe_exit();
+    }));
+}
+
+pub fn with_sizeup(f: impl FnOnce(&mut crate::ui::sizeup_window::SizeupContent, &mut crate::ui::host::Host)) {
+    let Some(w) = with(|a| a.sizeup.clone()).flatten() else { return };
+    if let Ok(mut m) = w.try_borrow_mut() {
+        let Window { host, c } = &mut *m;
+        if !host.closed {
+            f(c, host);
+        }
+    }
+}
+
 // ================= copy history (Settings > Copy history) =================
 
 pub fn show_history(owner: Option<Win>) {
@@ -794,14 +856,14 @@ fn power_off() {
 /// Exits when nothing is left to do (not in tray mode).
 pub fn maybe_exit() {
     // no window left: the texts laid out for them go too (a Choppy in the tray waits small)
-    if with(|a| a.mains.is_empty() && a.settings.is_none() && a.history.is_none() && a.bench.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
+    if with(|a| a.mains.is_empty() && a.settings.is_none() && a.history.is_none() && a.bench.is_none() && a.sizeup.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
         gfx().forget_texts();
     }
     let quit = with(|a| {
         if a.resident || a.manager.busy() {
             return false;
         }
-        if !a.mains.is_empty() || a.settings.is_some() || a.history.is_some() || a.bench.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
+        if !a.mains.is_empty() || a.settings.is_some() || a.history.is_some() || a.bench.is_some() || a.sizeup.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
             return false;
         }
         if a.hook.is_some() && !a.quit_requested {
@@ -988,7 +1050,7 @@ pub fn tray_open() {
     if manager().current().is_some() || main_window().is_some() {
         show_main(false);
     } else {
-        show_settings(None);
+        show_sizeup(None);
     }
 }
 

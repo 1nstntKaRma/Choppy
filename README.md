@@ -2,7 +2,7 @@
 
 <img src="screenshots/icon.png" width="96" align="right" alt="Choppy">
 
-> ⚡ Windows 10 / 11 - fast, clear file copier<br>
+> ⚡ Windows 10 / 11 - fast, clear file copier, and a quick look at what fills your drives<br>
 > ⚡ Everything that matters in one plain, dark window.
 
 [![Version](https://img.shields.io/github/v/release/1nstntKaRma/Choppy?label=version&color=blue)](https://github.com/1nstntKaRma/Choppy/releases/latest)
@@ -29,9 +29,10 @@
 - **Careful with your files:** a file only counts as copied once it is complete (and checked, with Verify on) - until then it is either under a temporary name or marked as unfinished. A move deletes the original only after its copy is on the disk. After a cancel, a crash or a power cut, the next start offers **Resume**.
 - **Quick:** with Choppy in the tray, its window opens in a fraction of a second after Ctrl+V or a right-click paste.
 - **Checks your drives:** the drive's name on both sides of every copy, and a USB drive held back by its port, cable or hub is flagged beside its name (*⚠ USB 2.0, can do 5 Gbps*).
+- **Size up:** right-click a folder or a drive → *Size up with Choppy* to see what fills it - folders biggest first, rings, kinds of files, the biggest files - and delete what you don't need, or force delete what won't go.
 - **Built-in Benchmark:** *Settings → Benchmark* runs Choppy VS Windows on every drive and saves a report with both times per route.
 - **One-click updates:** a new version puts a green dot on the tray icon and a glowing *Update to vX* at the top of Settings. One click installs it - your settings stay. A running copy finishes first.
-- **Zero dependencies:** one `Choppy.exe` (about 3.7 MB) with everything inside - nothing else to install. Installs per user - no administrator rights.
+- **Zero dependencies:** one `Choppy.exe` (about 4.8 MB) with everything inside - nothing else to install. Installs per user - no administrator rights.
 
 ---
 
@@ -75,6 +76,15 @@ Non-interactive: `-Shell Apply`, `-Shell RightClick`, `-Shell Revert` or `-Shell
 - **Side by side or queued:** copies that share no drive run at the same time, each in its own window; a copy on the same disk waits its turn. At the end, **Retry failed**, **Log** and **Open folder**.
 - **History** (Settings): the last 100 copies - what, where to, when and how each ended - with **Retry** for a copy's failed files.
 
+## Size Up
+
+See what fills a drive or a folder: right-click it → **Size up with Choppy**, or open Choppy and pick a drive, the whole PC or a folder.
+
+- The scan shows while it runs: folders biggest first, rings around the folder you pick, its kinds of files (videos, pictures, programs...) and its biggest files - by **Size** or **On disk**.
+- Right-click anything: open, show in Explorer, properties, copy the path, rescan a folder.
+- **Del** sends it to the Recycle Bin, **Shift+Del** deletes it for good. **Force delete** (as administrator) closes programs running from inside, takes ownership, releases other programs' hold on it, and leaves what Windows still holds for the next restart.
+- Windows' own folders, Program Files and your profile's main folders are never deleted.
+
 ## Default File Manager
 
 **On:** Ctrl+V of files in an Explorer window or on the desktop opens Choppy, and so does dragging files onto a folder there - moved or copied as Windows would pick (same drive = move, Ctrl / Shift too). Pasting text (renaming a file, the address bar, search), a right-button drag, Alt (shortcuts) and drops on other programs stay Windows' own.
@@ -111,7 +121,7 @@ Everything is per user:
 - `%LOCALAPPDATA%\Programs\Choppy\Choppy.exe` (and `build.ps1`, which removes it) + a Start menu shortcut
 - An entry in Windows' list of apps (`HKCU\...\Uninstall\Choppy`)
 - `HKCU\Software\Choppy` (settings) and `%LOCALAPPDATA%\Choppy` (logs, Benchmark reports)
-- `HKCU\Software\Classes\{Directory, Directory\Background, Drive}\shell\ChoppyPaste` (right-click entry)
+- `HKCU\Software\Classes\{Directory, Directory\Background, Drive}\shell\ChoppyPaste` and `ChoppySizeUp` (right-click entries)
 - Default file manager only: `HKCU\...\Run\Choppy` (tray at sign-in)
 
 `Revert to Windows Copy.cmd` - or *Uninstall* in *Settings → Apps* - removes all of it (logs stay).
