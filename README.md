@@ -108,12 +108,13 @@ The badge in the window shows the choice: *Adaptive · 1 stream*.
 
 Everything is per user:
 
-- `%LOCALAPPDATA%\Programs\Choppy\Choppy.exe` + a Start menu shortcut
+- `%LOCALAPPDATA%\Programs\Choppy\Choppy.exe` (and `build.ps1`, which removes it) + a Start menu shortcut
+- An entry in Windows' list of apps (`HKCU\...\Uninstall\Choppy`)
 - `HKCU\Software\Choppy` (settings) and `%LOCALAPPDATA%\Choppy` (logs, Benchmark reports)
 - `HKCU\Software\Classes\{Directory, Directory\Background, Drive}\shell\ChoppyPaste` (right-click entry)
 - Default file manager only: `HKCU\...\Run\Choppy` (tray at sign-in)
 
-`Revert to Windows Copy.cmd` removes all of it (logs stay).
+`Revert to Windows Copy.cmd` - or *Uninstall* in *Settings → Apps* - removes all of it (logs stay).
 
 ## License
 
