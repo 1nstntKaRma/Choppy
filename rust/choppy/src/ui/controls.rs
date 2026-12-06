@@ -214,22 +214,22 @@ impl PathText {
             let mut par = parent.clone();
             let mut pf = cv.g.text(&[(&par, font, pc)], &ideal, cv.scale);
             if pf.w + lf.w > r.w && !par.is_empty() {
-                // drop characters from the start of the parent until it fits
+                // drop the fewest characters from the start of the parent that make it fit (a binary search: the
+                // shorter, the narrower; one character at a time was up to ~100 texts laid out per refresh)
                 let chars: Vec<char> = parent.chars().collect();
-                let mut cut = 1;
-                while cut < chars.len() {
-                    let s: String = std::iter::once('…').chain(chars[cut..].iter().copied()).collect();
-                    pf = cv.g.text(&[(&s, font, pc)], &ideal, cv.scale);
-                    if pf.w + lf.w <= r.w {
-                        par = s;
-                        break;
+                let cut_at = |cut: usize| std::iter::once('…').chain(chars[cut..].iter().copied()).collect::<String>();
+                let fits = |s: &str| cv.g.text(&[(s, font, pc)], &ideal, cv.scale).w + lf.w <= r.w;
+                let (mut lo, mut hi) = (1, chars.len());
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if fits(&cut_at(mid)) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
                     }
-                    cut += 1;
                 }
-                if cut >= chars.len() {
-                    par = "…\\".into();
-                    pf = cv.g.text(&[(&par, font, pc)], &ideal, cv.scale);
-                }
+                par = if lo < chars.len() { cut_at(lo) } else { "…\\".into() };
+                pf = cv.g.text(&[(&par, font, pc)], &ideal, cv.scale);
                 // very little room: the folder's own name matters more than "…\"
                 if pf.w + lf.w > r.w {
                     par.clear();
