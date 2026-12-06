@@ -573,6 +573,10 @@ pub fn bench_closed() {
 
 /// Exits when nothing is left to do (not in tray mode).
 pub fn maybe_exit() {
+    // no window left: the texts laid out for them go too (a Choppy in the tray waits small)
+    if with(|a| a.main.is_none() && a.settings.is_none() && a.bench.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
+        gfx().forget_texts();
+    }
     let quit = with(|a| {
         if a.resident || a.manager.busy() {
             return false;

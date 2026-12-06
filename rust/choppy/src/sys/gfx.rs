@@ -126,6 +126,20 @@ pub fn line_metrics(fonts: &[Font], scale: f64) -> (f64, f64) {
     ((asc + desc) / scale, asc / scale)
 }
 
+/// How the windows are drawn: by Direct2D's software renderer, not the graphics card. Choppy's windows are small and
+/// change a few times a second, and a target on the graphics card loads its driver into the process for good (an
+/// NVIDIA card's user-mode driver: ~150 MB of DLLs, ~45 MB of private memory and a dozen threads in a Choppy that
+/// waits in the tray). The pictures are the same: the test hook's shots were drawn in software from the start.
+/// CHOPPY_GPU=1 (tests) draws on the graphics card as before 2.06.
+fn target_type() -> D2D1_RENDER_TARGET_TYPE {
+    static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *GPU.get_or_init(|| std::env::var_os("CHOPPY_GPU").is_some_and(|v| v == "1")) {
+        D2D1_RENDER_TARGET_TYPE_DEFAULT
+    } else {
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE
+    }
+}
+
 /// Factories and fonts, shared by every window of the UI thread.
 pub struct Gfx {
     d2d: ID2D1Factory1,
@@ -136,6 +150,7 @@ pub struct Gfx {
     fam_icons: HSTRING,
     fam_menu: HSTRING,
     formats: RefCell<HashMap<(Fam, u64, u16, bool, bool, u8), IDWriteTextFormat>>,
+    texts: RefCell<TextCache>,
     ellipsis: RefCell<HashMap<(Fam, u64, u16), IDWriteInlineObject>>,
     params: RefCell<Option<IDWriteRenderingParams>>,
 }
@@ -163,6 +178,7 @@ impl Gfx {
                 dw,
                 wic,
                 formats: RefCell::new(HashMap::new()),
+                texts: RefCell::new(TextCache::default()),
                 ellipsis: RefCell::new(HashMap::new()),
                 params: RefCell::new(None),
             }))
@@ -222,7 +238,34 @@ impl Gfx {
     }
 
     /// A laid-out text: one or more runs (each its own font and color) as WPF lays out a TextBlock's Runs.
+    /// The windows are laid out again on every refresh (10 a second while a copy runs) with mostly the same texts:
+    /// a text laid out lately is taken again (the same words, fonts and options give the same layout; the colors
+    /// are given at drawing). It is kept from its second time on, so the numbers that change every refresh don't
+    /// pile up.
     pub fn text(&self, runs: &[(&str, Font, Argb)], o: &TextOpts, scale: f64) -> Text {
+        let key = TextKey::new(runs, o, scale);
+        let had = self.texts.borrow_mut().get(&key);
+        if let Some(Some(mut t)) = had {
+            for (r, run) in t.runs.iter_mut().zip(runs) {
+                r.1 = run.2;
+            }
+            return t;
+        }
+        let mut t = self.make_text(runs, o, scale);
+        if t.layout.is_some() {
+            let key = Rc::new(key);
+            t.key = Some(key.clone());
+            self.texts.borrow_mut().put(key, had.is_some().then(|| t.clone()));
+        }
+        t
+    }
+
+    /// Drops the texts kept for the windows (the last window closed).
+    pub fn forget_texts(&self) {
+        *self.texts.borrow_mut() = TextCache::default();
+    }
+
+    fn make_text(&self, runs: &[(&str, Font, Argb)], o: &TextOpts, scale: f64) -> Text {
         let text: String = runs.iter().map(|r| r.0).collect();
         let wide: Vec<u16> = text.encode_utf16().collect();
         let base = runs.first().map(|r| r.1).unwrap_or(Font { fam: Fam::Ui, size: 12.0, weight: 400 });
@@ -290,6 +333,7 @@ impl Gfx {
             let w = if multi && !(o.wrap && limited) { m.widthIncludingTrailingWhitespace.max(m.width) } else { w };
             Text {
                 layout: Some(lay),
+                key: None,
                 runs: run_lens,
                 w: w as f64,
                 h: if multi { step * count as f64 } else if o.line_height > 0.0 { o.line_height } else { line_h },
@@ -363,11 +407,12 @@ impl Gfx {
 
     // ---------- render targets ----------
 
-    /// A window's target (grayscale text like WPF draws these windows).
+    /// A window's target (grayscale text like WPF draws these windows), drawn by Direct2D's own software renderer
+    /// (see `target_type`).
     pub fn hwnd_target(&self, hwnd: HWND, w: u32, h: u32, dpi: f64) -> Option<Target> {
         unsafe {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: target_type(),
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
                 dpiX: dpi as f32,
                 dpiY: dpi as f32,
@@ -390,7 +435,7 @@ impl Gfx {
     pub fn dc_target(&self) -> Option<Target> {
         unsafe {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: target_type(),
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 dpiX: 96.0,
                 dpiY: 96.0,
@@ -538,18 +583,44 @@ enum Kind {
     Wic(IWICBitmap),
 }
 
-/// A render target with what belongs to it (brushes, dashes, uploaded images).
+/// A render target with what belongs to it (brushes, dashes, uploaded images, the texts it drew lately).
 pub struct Target {
     rt: ID2D1RenderTarget,
     kind: Kind,
     brushes: HashMap<Argb, ID2D1SolidColorBrush>,
     strokes: HashMap<u64, ID2D1StrokeStyle>,
     bitmaps: HashMap<u64, ID2D1Bitmap>,
+    /// A window drawn in software keeps the pixels of its texts (two generations, as Gfx's texts) and of its
+    /// background.
+    keep_pixels: bool,
+    texts: HashMap<TextBmpKey, Option<TextBmp>>,
+    texts_old: HashMap<TextBmpKey, Option<TextBmp>>,
+    fills: Vec<(GradKey, TextBmp)>,
+}
+
+/// A big gradient fill as a target drew it: its size and place within a pixel, corners and colors.
+#[derive(PartialEq)]
+struct GradKey {
+    px: (u32, u32, u32, u32),
+    radius: u64,
+    stops: Vec<(u64, Argb)>,
+    dir: (u64, u64, u64, u64),
 }
 
 impl Target {
     fn new(rt: ID2D1RenderTarget, kind: Kind) -> Target {
-        Target { rt, kind, brushes: HashMap::new(), strokes: HashMap::new(), bitmaps: HashMap::new() }
+        let keep_pixels = !matches!(kind, Kind::Wic(_)) && target_type() == D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        Target {
+            rt,
+            kind,
+            brushes: HashMap::new(),
+            strokes: HashMap::new(),
+            bitmaps: HashMap::new(),
+            keep_pixels,
+            texts: HashMap::new(),
+            texts_old: HashMap::new(),
+            fills: Vec::new(),
+        }
     }
     pub fn set_dpi(&self, dpi: f64) {
         unsafe { self.rt.SetDpi(dpi as f32, dpi as f32) };
@@ -583,9 +654,79 @@ impl Target {
     }
 }
 
+/// What a laid-out text is made from, all but the colors: the runs' words and fonts, the options, the scale.
+#[derive(PartialEq, Eq, Hash)]
+pub struct TextKey {
+    words: String,
+    runs: Vec<(u32, Fam, u64, u16)>,
+    opts: (u64, bool, bool, bool, u64, bool),
+    scale: u64,
+}
+
+impl TextKey {
+    fn new(runs: &[(&str, Font, Argb)], o: &TextOpts, scale: f64) -> TextKey {
+        TextKey {
+            words: runs.iter().map(|r| r.0).collect(),
+            runs: runs.iter().map(|r| (r.0.len() as u32, r.1.fam, r.1.size.to_bits(), r.1.weight)).collect(),
+            opts: (o.max_w.to_bits(), o.trim, o.wrap, o.align == TextAlign::Right, o.line_height.to_bits(), o.ideal),
+            scale: scale.to_bits(),
+        }
+    }
+}
+
+/// The texts laid out lately (None: asked for once so far), in two generations: when the newer one is full it
+/// becomes the older one, and a text still in use moves up again when it is asked for (at most 2 x 512 are kept).
+#[derive(Default)]
+struct TextCache {
+    new: HashMap<Rc<TextKey>, Option<Text>>,
+    old: HashMap<Rc<TextKey>, Option<Text>>,
+}
+
+impl TextCache {
+    const GENERATION: usize = 512;
+
+    /// Some(Some) = laid out lately, Some(None) = asked for once before, None = new.
+    fn get(&mut self, k: &TextKey) -> Option<Option<Text>> {
+        if let Some(t) = self.new.get(k) {
+            return Some(t.clone());
+        }
+        let (k, t) = self.old.remove_entry(k)?;
+        let c = t.clone();
+        self.put(k, t);
+        Some(c)
+    }
+
+    fn put(&mut self, k: Rc<TextKey>, t: Option<Text>) {
+        if self.new.len() >= Self::GENERATION && !self.new.contains_key(&k) {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(k, t);
+    }
+}
+
+/// A text as a target drew it (see `Canvas::text_from_bitmap`): which text, in which colors, where in a pixel.
+#[derive(PartialEq, Eq, Hash)]
+struct TextBmpKey {
+    text: Rc<TextKey>,
+    colors: Vec<Argb>,
+    fx: u32,
+    fy: u32,
+}
+
+/// Its pixels and where they sit from the pixel the text starts in.
+struct TextBmp {
+    bmp: Option<ID2D1Bitmap>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
 /// A laid-out text. Sizes in DIPs.
+#[derive(Clone)]
 pub struct Text {
     layout: Option<IDWriteTextLayout>,
+    key: Option<Rc<TextKey>>,
     runs: Vec<(u32, Argb)>,
     /// Width including trailing white space (what TextBlock measures).
     pub w: f64,
@@ -598,7 +739,7 @@ pub struct Text {
 
 impl Text {
     fn empty(h: f64, asc: f64, runs: Vec<(u32, Argb)>) -> Text {
-        Text { layout: None, runs, w: 0.0, h, asc, dw_baseline: 0.0, line_shift: 0.0 }
+        Text { layout: None, key: None, runs, w: 0.0, h, asc, dw_baseline: 0.0, line_shift: 0.0 }
     }
     /// The character position under x (DIPs from the text's start).
     pub fn hit(&self, x: f64) -> u32 {
@@ -728,6 +869,14 @@ impl<'a> Canvas<'a> {
     /// Text with the top of its TextBlock at (x, y).
     pub fn text(&mut self, t: &Text, x: f64, y: f64) {
         let Some(layout) = &t.layout else { return };
+        if self.t.keep_pixels
+            && let Some(key) = &t.key
+        {
+            let oy = if t.dw_baseline < 0.0 { y } else { y + t.line_shift + t.asc - t.dw_baseline };
+            if self.text_from_bitmap(t, layout, key, x, oy) {
+                return;
+            }
+        }
         let mut pos = 0;
         let mut first = None;
         for &(len, c) in t.runs.iter() {
@@ -746,6 +895,102 @@ impl<'a> Canvas<'a> {
             // put DirectWrite's baseline where WPF's is (wrapped text: the line spacing puts it there already)
             let oy = if t.dw_baseline < 0.0 { y } else { y + t.line_shift + t.asc - t.dw_baseline };
             unsafe { self.t.rt.DrawTextLayout(v2(x, oy), layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        }
+    }
+
+    /// Drawn in software, laying a text's glyphs into pixels is most of a frame's work (a copy window: ~35 texts,
+    /// 10 frames a second, the same words in most of them). A text is drawn once into a bitmap of its own, at the
+    /// same place within a pixel and with the same colors, and the bitmap is copied pixel for pixel after that - from
+    /// its second time on: a number that changes every frame is drawn the usual way and leaves no bitmap behind.
+    /// False = draw it the usual way (the first time, too big, or the bitmap couldn't be made).
+    fn text_from_bitmap(&mut self, t: &Text, layout: &IDWriteTextLayout, key: &Rc<TextKey>, x: f64, y: f64) -> bool {
+        let s = self.scale;
+        let (dx, dy) = (x * s, y * s);
+        let (ix, iy) = (dx.floor(), dy.floor());
+        let (fx, fy) = (dx - ix, dy - iy);
+        let k = TextBmpKey { text: key.clone(), colors: t.runs.iter().map(|r| r.1).collect(), fx: (fx as f32).to_bits(), fy: (fy as f32).to_bits() };
+        let had = match self.t.texts.get(&k) {
+            Some(e) => Some(e.is_some()),
+            None => self.t.texts_old.remove(&k).map(|e| {
+                let some = e.is_some();
+                self.keep_text(&k, e);
+                some
+            }),
+        };
+        match had {
+            Some(true) => {}
+            Some(false) => match self.make_text_bitmap(t, layout, fx, fy) {
+                Some(e) => self.keep_text(&k, Some(e)),
+                None => return false,
+            },
+            None => {
+                self.keep_text(&k, None);
+                return false;
+            }
+        }
+        let Some(Some(e)) = self.t.texts.get(&k) else { return false };
+        if let Some(bmp) = &e.bmp {
+            let (bx, by) = (ix + e.x, iy + e.y);
+            let dest = D2D_RECT_F { left: (bx / s) as f32, top: (by / s) as f32, right: ((bx + e.w) / s) as f32, bottom: ((by + e.h) / s) as f32 };
+            unsafe { self.t.rt.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None) };
+        }
+        true
+    }
+
+    fn keep_text(&mut self, k: &TextBmpKey, e: Option<TextBmp>) {
+        const GENERATION: usize = 256;
+        if self.t.texts.len() >= GENERATION && !self.t.texts.contains_key(k) {
+            self.t.texts_old = std::mem::take(&mut self.t.texts);
+        }
+        self.t.texts.insert(TextBmpKey { text: k.text.clone(), colors: k.colors.clone(), fx: k.fx, fy: k.fy }, e);
+    }
+
+    /// The text's glyphs in a bitmap of their own (transparent around them), drawn `fx`, `fy` pixels into its first
+    /// pixel as on the window. Its ink can reach past the layout's box (overhangs), so the bitmap covers the ink.
+    fn make_text_bitmap(&mut self, t: &Text, layout: &IDWriteTextLayout, fx: f64, fy: f64) -> Option<TextBmp> {
+        let s = self.scale;
+        let (mut runs, mut first) = (Vec::new(), None);
+        for &(len, c) in t.runs.iter() {
+            let b = self.brush(c)?;
+            if first.is_none() {
+                first = Some(b.clone());
+            }
+            runs.push((len, b));
+        }
+        let first = first?;
+        unsafe {
+            let om = layout.GetOverhangMetrics().ok()?;
+            let (lw, lh) = (layout.GetMaxWidth() as f64, layout.GetMaxHeight() as f64);
+            let (l, tp, r, b) = (-om.left as f64, -om.top as f64, lw + om.right as f64, lh + om.bottom as f64);
+            if !(r > l && b > tp) {
+                // nothing to draw (spaces only)
+                return Some(TextBmp { bmp: None, x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+            }
+            let x0 = (fx + l * s).floor() - 2.0;
+            let y0 = (fy + tp * s).floor() - 2.0;
+            let (w, h) = ((fx + r * s).ceil() + 2.0 - x0, (fy + b * s).ceil() + 2.0 - y0);
+            if !(w >= 1.0 && h >= 1.0 && w <= 4096.0 && h <= 4096.0 && w * h <= 1_000_000.0) {
+                return None;
+            }
+            let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+            let fmt = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+            let brt = self.t.rt.CreateCompatibleRenderTarget(None, Some(&size), Some(&fmt), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+            brt.SetDpi((96.0 * s) as f32, (96.0 * s) as f32);
+            brt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            if let Some(p) = self.g.rendering_params() {
+                brt.SetTextRenderingParams(&p);
+            }
+            let mut pos = 0;
+            for (len, b) in &runs {
+                let _ = layout.SetDrawingEffect(b, DWRITE_TEXT_RANGE { startPosition: pos, length: *len });
+                pos += len;
+            }
+            brt.BeginDraw();
+            brt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            brt.DrawTextLayout(v2((fx - x0) / s, (fy - y0) / s), layout, &first, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            brt.EndDraw(None, None).ok()?;
+            let bmp = brt.GetBitmap().ok()?;
+            Some(TextBmp { bmp: Some(bmp), x: x0, y: y0, w, h })
         }
     }
 
@@ -781,9 +1026,74 @@ impl<'a> Canvas<'a> {
     /// A linear gradient over `r` from (x0,y0) to (x1,y1) given as fractions of `r` (WPF's relative StartPoint /
     /// EndPoint), filling `r` with corner radius `radius`. sRGB interpolation (gamma 2.2) like WPF.
     pub fn fill_gradient(&mut self, r: Rect, radius: f64, stops: &[(f64, Argb)], from: (f64, f64), to: (f64, f64)) {
+        // the window's own background (the size of the window, the same every frame): drawn in software, blending
+        // its colors pixel by pixel was a third of a frame's work; its pixels are kept and copied instead
+        if self.t.keep_pixels && r.w * r.h * self.scale * self.scale >= 100_000.0 && self.gradient_from_bitmap(r, radius, stops, from, to) {
+            return;
+        }
         if let Some(br) = self.gradient(r, stops, from, to) {
             let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius as f32, radiusY: radius as f32 };
             unsafe { self.t.rt.FillRoundedRectangle(&rr, &br) };
+        }
+    }
+
+    /// A big gradient fill drawn once into a bitmap of its own (at the same place within a pixel), then copied.
+    fn gradient_from_bitmap(&mut self, r: Rect, radius: f64, stops: &[(f64, Argb)], from: (f64, f64), to: (f64, f64)) -> bool {
+        let s = self.scale;
+        let (dx, dy) = (r.x * s, r.y * s);
+        let (ix, iy) = (dx.floor(), dy.floor());
+        let (fx, fy) = (dx - ix, dy - iy);
+        let (w, h) = ((fx + r.w * s).ceil(), (fy + r.h * s).ceil());
+        if !(w >= 1.0 && h >= 1.0 && w <= 8192.0 && h <= 8192.0) {
+            return false;
+        }
+        let key = GradKey {
+            px: ((fx as f32).to_bits(), (fy as f32).to_bits(), ((r.w * s) as f32).to_bits(), ((r.h * s) as f32).to_bits()),
+            radius: radius.to_bits(),
+            stops: stops.iter().map(|&(p, c)| (p.to_bits(), c)).collect(),
+            dir: (from.0.to_bits(), from.1.to_bits(), to.0.to_bits(), to.1.to_bits()),
+        };
+        let at = match self.t.fills.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                let Some(made) = self.make_gradient_bitmap(Rect::new(fx / s, fy / s, r.w, r.h), radius, stops, from, to, w, h) else { return false };
+                // a window has one background; a few sizes are kept while it grows or shrinks
+                if self.t.fills.len() >= 4 {
+                    self.t.fills.remove(0);
+                }
+                self.t.fills.push((key, made));
+                self.t.fills.len() - 1
+            }
+        };
+        let e = &self.t.fills[at].1;
+        if let Some(bmp) = &e.bmp {
+            let dest = D2D_RECT_F { left: (ix / s) as f32, top: (iy / s) as f32, right: ((ix + e.w) / s) as f32, bottom: ((iy + e.h) / s) as f32 };
+            unsafe { self.t.rt.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None) };
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_gradient_bitmap(&mut self, r: Rect, radius: f64, stops: &[(f64, Argb)], from: (f64, f64), to: (f64, f64), w: f64, h: f64) -> Option<TextBmp> {
+        let s = self.scale;
+        unsafe {
+            let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+            let fmt = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+            let brt = self.t.rt.CreateCompatibleRenderTarget(None, Some(&size), Some(&fmt), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+            brt.SetDpi((96.0 * s) as f32, (96.0 * s) as f32);
+            let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(p, c)| D2D1_GRADIENT_STOP { position: p as f32, color: color(c) }).collect();
+            let coll = brt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: v2(r.x + r.w * from.0, r.y + r.h * from.1),
+                endPoint: v2(r.x + r.w * to.0, r.y + r.h * to.1),
+            };
+            let br = brt.CreateLinearGradientBrush(&p, None, &coll).ok()?;
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius as f32, radiusY: radius as f32 };
+            brt.BeginDraw();
+            brt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            brt.FillRoundedRectangle(&rr, &br);
+            brt.EndDraw(None, None).ok()?;
+            Some(TextBmp { bmp: Some(brt.GetBitmap().ok()?), x: 0.0, y: 0.0, w, h })
         }
     }
 
@@ -889,8 +1199,10 @@ impl<'a> Canvas<'a> {
         unsafe { self.t.rt.PopAxisAlignedClip() };
     }
 
-    /// WPF's Opacity on a part of the window: drawn as a group, then faded.
-    pub fn push_opacity(&mut self, o: f64) {
+    /// WPF's Opacity on a part of the window: drawn as a group, then faded. `r` = the part (DIPs): the group is kept
+    /// to it and a margin for what may stick out (a glow, a shadow), not the whole window - drawn in software, a
+    /// layer costs every pixel it covers.
+    pub fn push_opacity(&mut self, o: f64, r: Rect) {
         if o >= 1.0 {
             self.layers.push(false);
             return;
@@ -900,8 +1212,9 @@ impl<'a> Canvas<'a> {
                 self.layers.push(false);
                 return;
             };
+            const SPILL: f64 = 64.0;
             let p = D2D1_LAYER_PARAMETERS {
-                contentBounds: D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 },
+                contentBounds: Rect::new(r.x - SPILL, r.y - SPILL, r.w + 2.0 * SPILL, r.h + 2.0 * SPILL).d2d(),
                 geometricMask: std::mem::ManuallyDrop::new(None),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 maskTransform: Matrix3x2::identity(),

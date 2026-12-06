@@ -1051,7 +1051,7 @@ impl El {
             return;
         }
         let r = self.rect;
-        cv.push_opacity(self.opacity);
+        cv.push_opacity(self.opacity, r);
         if self.clip {
             cv.push_clip(r);
         }
