@@ -70,13 +70,14 @@ Non-interactive: `-Shell Apply`, `-Shell RightClick`, `-Shell Revert` or `-Shell
 ## The Window
 
 - **Compact** or **Extended** - Choppy remembers your choice.
-- **Quick toggles** (extended view): **Close at completion**, **Verify files** and **Speed limit**, for the copy that is running.
+- **Quick toggles** (extended view): **Close at completion**, **Verify files** and **Speed limit**, for the copy that is running, and **Shut down** - the PC turns off once every copy is done (30 s to cancel).
 - **File already there:** both files side by side - **Compare**, **Skip**, **Keep both** or **Replace**, with *Apply to all*. Or set one answer for every copy in Settings.
-- **Queue and end report:** a new copy waits while one runs; at the end, **Retry failed**, **Log** and **Open folder**.
+- **Side by side or queued:** copies that share no drive run at the same time, each in its own window; a copy on the same disk waits its turn. At the end, **Retry failed**, **Log** and **Open folder**.
+- **History** (Settings): the last 100 copies - what, where to, when and how each ended - with **Retry** for a copy's failed files.
 
 ## Default File Manager
 
-**On:** Ctrl+V of files in an Explorer window or on the desktop opens Choppy. Pasting text (renaming a file, the address bar, search) and drag and drop stay Windows' own.
+**On:** Ctrl+V of files in an Explorer window or on the desktop opens Choppy, and so does dragging files onto a folder there - moved or copied as Windows would pick (same drive = move, Ctrl / Shift too). Pasting text (renaming a file, the address bar, search), a right-button drag, Alt (shortcuts) and drops on other programs stay Windows' own.
 
 **Off:** Windows is left alone - use right-click **Paste with Choppy** on folders and drives.
 
