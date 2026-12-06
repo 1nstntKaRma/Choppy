@@ -153,6 +153,34 @@ pub fn sleep_ms(ms: u32) {
     unsafe { Sleep(ms) }
 }
 
+/// Shuts the PC down, as Start > Power > Shut down: the apps are asked to close as usual (one that doesn't answer is
+/// closed; none with something unsaved is forced). The shutdown privilege every user has is switched on first.
+/// Never with the test hook (CHOPPY_TESTHOOK): a test only writes it down. Err = the Windows error code.
+pub fn shut_down() -> Result<(), u32> {
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Shutdown::{
+        EWX_FORCEIFHUNG, EWX_POWEROFF, EWX_SHUTDOWN, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_APPLICATION,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    if std::env::var_os("CHOPPY_TESTHOOK").is_some_and(|d| !d.is_empty()) {
+        return Ok(());
+    }
+    unsafe {
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).map_err(|e| win32_code(&e))?;
+        let mut tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Attributes: SE_PRIVILEGE_ENABLED, ..Default::default() }] };
+        let r = LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut tp.Privileges[0].Luid)
+            .and_then(|_| AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None));
+        let _ = CloseHandle(tok);
+        r.map_err(|e| win32_code(&e))?;
+        ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_FLAG_PLANNED)
+            .map_err(|e| win32_code(&e))
+    }
+}
+
 /// SetThreadExecutionState for the calling thread (ES_CONTINUOUS | ES_SYSTEM_REQUIRED: the PC doesn't sleep).
 pub fn set_thread_execution_state(flags: u32) {
     unsafe {

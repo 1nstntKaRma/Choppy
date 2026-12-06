@@ -28,6 +28,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",                     # VirtualAlloc: the pipeline's aligned buffers
     "Win32_System_SystemInformation",          # GlobalMemoryStatusEx (buffer and cache budgets), the clock
     "Win32_System_Power",                      # SetThreadExecutionState: the PC doesn't sleep mid-copy
+    "Win32_System_Shutdown",                   # ExitWindowsEx: "Shut down" when the copies are done
     # step 4: the windows (look test A's own UI layer)
     "Win32_Graphics_Direct2D",                 # drawing
     "Win32_Graphics_Direct2D_Common",

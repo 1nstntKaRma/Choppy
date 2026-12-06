@@ -46,6 +46,7 @@ const VIEW: u32 = 12;
 const OPEN: u32 = 13;
 const RETRY: u32 = 14;
 const LOG: u32 = 15;
+const TG_POWER: u32 = 16;
 
 const T_TICK: usize = T_USER + 1;
 const T_LIFT: usize = T_USER + 2;
@@ -1176,6 +1177,7 @@ impl MainContent {
                 self.v.tg_close = !self.v.tg_close;
                 self.quick_changed(h, TG_CLOSE);
             }
+            "power" => self.click(h, TG_POWER),
             "limit" => {
                 self.v.tg_limit = !self.v.tg_limit;
                 self.quick_changed(h, TG_LIMIT);
@@ -1467,7 +1469,17 @@ impl Content for MainContent {
                 .child(donut(v.donut.clone()).size(76.0, 76.0).left().vcenter().named("DonutChart"))
                 .child(legend),
         );
-        let quick = vstack().m(0.0, 18.0, 0.0, 0.0).child(text("QUICK TOGGLES", T_CAP, LABEL)).child(
+        // "Shut down": on the caption's line, while there is a copy to wait for (or it is on)
+        let power = crate::app::shut_down_armed();
+        let quick_head = grid(&[], &[]).child(text("QUICK TOGGLES", T_CAP, LABEL).vcenter()).child(
+            quick_dot(TG_POWER, power, "Shut down", "Shut down the PC when all copies are done (30 s to cancel)")
+                .right()
+                .vcenter()
+                .m(0.0, -4.0, 0.0, -4.0)
+                .shown(power || self.manager.busy())
+                .named("TgPower"),
+        );
+        let quick = vstack().m(0.0, 18.0, 0.0, 0.0).child(quick_head).child(
             wrap()
                 .m(0.0, 9.0, 0.0, -6.0)
                 .child(crate::ui::kit::quick(ui, TG_CLOSE, v.tg_close, "Close at completion", "Close this window a few seconds after a copy finishes with no problems").named("TgClose"))
@@ -1577,6 +1589,10 @@ impl Content for MainContent {
             TG_LIMIT => {
                 self.v.tg_limit = !self.v.tg_limit;
                 self.quick_changed(h, TG_LIMIT);
+            }
+            TG_POWER => {
+                crate::app::set_shut_down(!crate::app::shut_down_armed());
+                h.invalidate();
             }
             PAUSE => self.pause_click(h),
             SKIP => {

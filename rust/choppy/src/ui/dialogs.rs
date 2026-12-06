@@ -19,6 +19,10 @@ const B1: u32 = 1;
 const B2: u32 = 2;
 const LINK: u32 = 3;
 const LICENSE: u32 = 4;
+/// A countdown's clock (4 times a second, so the seconds shown never lag).
+const T_COUNT: usize = crate::ui::host::T_USER + 1;
+/// What a countdown answers when its time is up.
+pub const TIME_UP: i32 = 3;
 
 pub type Done = Box<dyn FnOnce(i32)>;
 
@@ -33,6 +37,13 @@ pub struct DialogContent {
     done: Option<Done>,
     /// The windows this one disabled (ShowDialog), enabled again when it closes.
     disabled: Vec<Win>,
+    /// A countdown: its title follows the seconds left, and at 0 it answers TIME_UP.
+    countdown: Option<Countdown>,
+}
+
+struct Countdown {
+    until: std::time::Instant,
+    title: Box<dyn Fn(u64) -> String>,
 }
 
 struct About {
@@ -84,6 +95,24 @@ impl Content for DialogContent {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn timer(&mut self, h: &mut Host, id: usize) {
+        if id != T_COUNT || h.closed {
+            return;
+        }
+        let Some(c) = &self.countdown else { return };
+        let left = c.until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            h.win.kill_timer(T_COUNT);
+            self.answer(h, TIME_UP);
+            return;
+        }
+        let t = (c.title)(left.as_secs_f64().ceil() as u64);
+        if t != self.title {
+            self.title = t;
+            h.invalidate();
         }
     }
 
@@ -180,6 +209,25 @@ pub fn show(owner: Option<Win>, title: &str, text: &str, primary: &str, secondar
         result: 0,
         done: Some(Box::new(done)),
         disabled: Vec::new(),
+        countdown: None,
+    };
+    open(owner, c, 440.0, true);
+}
+
+/// A question that answers itself: `title(seconds left)` counts down from `secs`, and at 0 it closes with TIME_UP.
+/// The second button has the focus (Enter and Esc both press it), so a key meant for another window can't go ahead.
+#[allow(clippy::too_many_arguments)]
+pub fn countdown(owner: Option<Win>, secs: u64, title: impl Fn(u64) -> String + 'static, text: &str, primary: &str, secondary: &str, done: impl FnOnce(i32) + 'static) {
+    let c = DialogContent {
+        title: title(secs),
+        text: Some(text.into()),
+        primary: primary.into(),
+        secondary: Some(secondary.into()),
+        about: None,
+        result: 0,
+        done: Some(Box::new(done)),
+        disabled: Vec::new(),
+        countdown: Some(Countdown { until: std::time::Instant::now() + std::time::Duration::from_secs(secs), title: Box::new(title) }),
     };
     open(owner, c, 440.0, true);
 }
@@ -204,6 +252,7 @@ pub fn about(owner: Option<Win>) {
         result: 0,
         done: None,
         disabled: Vec::new(),
+        countdown: None,
     };
     open(owner, c, 520.0, false);
 }
@@ -239,8 +288,11 @@ fn open(owner: Option<Win>, mut c: DialogContent, width: f64, topmost_alone: boo
             }
         };
         host.place(c, at);
-        // Loaded: the primary button (About: Close) has the focus
-        host.ui.focus = B1;
+        // Loaded: the primary button (About: Close) has the focus; a countdown's second one (Cancel)
+        host.ui.focus = if c.countdown.is_some() { B2 } else { B1 };
+        if c.countdown.is_some() {
+            host.win.set_timer(T_COUNT, 250);
+        }
         host.win.show_drawn(!park);
     }
     crate::app::register_dialog(rc);

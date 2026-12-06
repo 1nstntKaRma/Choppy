@@ -56,6 +56,11 @@ impl Drop for TestHook {
     }
 }
 
+/// A line for the tests in <dir>\out.txt (what the app would have done: "power off").
+pub fn note(dir: &Path, line: &str) {
+    append(&dir.join("out.txt"), &format!("{line}\r\n"));
+}
+
 fn append(f: &Path, text: &str) {
     if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
         let _ = fh.write_all(text.as_bytes());

@@ -242,9 +242,11 @@ fn make_manager() -> Arc<JobManager> {
         // a new copy: the window comes up on top
         win::post(Box::new(|| show_main(true)));
     }));
-    m.all_done = Some(Arc::new(|_| {
-        win::post(Box::new(|| {
+    m.all_done = Some(Arc::new(|last| {
+        let last = last.cloned();
+        win::post(Box::new(move || {
             crate::update::copies_done(); // an update that waited for the copies
+            shut_down_if_asked(last);
             maybe_exit();
         }))
     }));
@@ -569,6 +571,55 @@ pub fn bench_closed() {
         with(|a| a.bench = None);
         maybe_exit();
     }));
+}
+
+// ================= "Shut down" when the copies are done =================
+
+thread_local! {
+    static SHUT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The copy window's "Shut down" toggle: once every copy is done (none running or waiting), the PC shuts down after
+/// 30 s to cancel. Never saved: it is for the copies of this sitting only.
+pub fn shut_down_armed() -> bool {
+    SHUT_DOWN.with(|s| s.get())
+}
+
+pub fn set_shut_down(on: bool) {
+    SHUT_DOWN.with(|s| s.set(on));
+}
+
+/// All copies are done: with "Shut down" on, the countdown. The toggle goes off either way; a last copy canceled by
+/// the user means someone is there, so then nothing more happens.
+fn shut_down_if_asked(last: Option<Arc<CopyJob>>) {
+    if !shut_down_armed() || manager().busy() {
+        return;
+    }
+    set_shut_down(false);
+    with_main(|w| w.host.invalidate());
+    if last.is_some_and(|j| j.phase() == crate::engine::model::JobPhase::Canceled) {
+        return;
+    }
+    paste_log::write("All copies done: shutting down in 30 s (Shut down was on).");
+    dialogs::countdown(None, 30, |s| format!("Shutting down in {s} s"), "All copies are done.", "Shut down", "Cancel", |r| {
+        if r == 1 || r == dialogs::TIME_UP {
+            power_off();
+        } else {
+            paste_log::write("Shut down canceled.");
+        }
+    });
+}
+
+fn power_off() {
+    if let Some(dir) = std::env::var_os("CHOPPY_TESTHOOK").filter(|d| !d.is_empty()) {
+        // a test: written down, never done
+        crate::testhook::note(std::path::Path::new(&dir), "power off");
+        return;
+    }
+    paste_log::write("Shutting the PC down.");
+    if let Err(code) = crate::sys::shut_down() {
+        dialogs::show(None, "Couldn't shut down the PC", &crate::sys::error_text(code), "OK", None, |_| {});
+    }
 }
 
 /// Exits when nothing is left to do (not in tray mode).
