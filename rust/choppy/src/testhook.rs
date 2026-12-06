@@ -265,6 +265,12 @@ fn run(line: &str) -> String {
             "ok".into()
         }
         "update" => crate::update::for_test(arg),
+        "drag" => {
+            // drag and drop in Explorer: is it watching, drops taken, drops left to Windows
+            use crate::explorer::drag_hook as d;
+            use std::sync::atomic::Ordering::SeqCst;
+            format!("running={} taken={} left={}", d::running() as i32, d::TAKEN.load(SeqCst), d::LEFT.load(SeqCst))
+        }
         "quit" => {
             crate::app::quit_for_test();
             "ok".into()

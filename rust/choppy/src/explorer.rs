@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 pub mod clipboard_files;
+pub mod drag_hook;
 pub mod icon_refresh;
 pub mod paste_hook;
 pub mod paste_log;

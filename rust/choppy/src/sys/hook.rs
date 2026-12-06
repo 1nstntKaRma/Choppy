@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent,
+    CallNextHookEx, DispatchMessageW, GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent, TranslateMessage,
     GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, KillTimer, MSG, PostThreadMessageW, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT, WM_TIMER,
 };
@@ -94,6 +94,31 @@ pub fn thread_message_loop(mut on_timer: impl FnMut()) {
             on_timer();
         }
     }
+}
+
+/// GetMessage until WM_QUIT, every message dispatched (COM's calls into this thread's objects come as messages);
+/// `on_msg` for each `msg` posted to the thread itself.
+pub fn thread_message_loop_with(msg: u32, mut on_msg: impl FnMut()) {
+    let mut m = MSG::default();
+    loop {
+        let r: BOOL = unsafe { GetMessageW(&mut m, None, 0, 0) };
+        if r.0 <= 0 {
+            break;
+        }
+        if m.message == msg && m.hwnd.0.is_null() {
+            on_msg();
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+/// PostThreadMessage(msg) with no parameters.
+pub fn post_thread_message(thread_id: u32, msg: u32) -> bool {
+    thread_id != 0 && unsafe { PostThreadMessageW(thread_id, msg, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 /// Ends that thread's message loop.

@@ -17,7 +17,7 @@ use crate::engine::handoff;
 use crate::engine::model::{ConflictAnswer, ConflictInfo, ConflictPolicy, JobSpec, OpKind};
 use crate::engine::paths;
 use crate::engine::settings::{Settings, app_paths};
-use crate::explorer::{clipboard_files, icon_refresh, paste_hook, paste_log, shell_location, takeover};
+use crate::explorer::{clipboard_files, drag_hook, icon_refresh, paste_hook, paste_log, shell_location, takeover};
 use crate::job_manager::JobManager;
 use crate::sys::gfx::Gfx;
 use crate::sys::win::{self, Win};
@@ -290,6 +290,7 @@ pub fn run(args: &[WString], mutex: crate::sys::NamedMutex, pipe_name: &str, ele
     // OnExit: a quit on purpose - the guard (if any) leaves without starting anything
     crate::guard::quitting();
     paste_hook::stop();
+    drag_hook::stop();
     // the app (its windows, the test hook's timer) goes now, while the UI thread's other thread-locals are still there:
     // left to the thread's end, it would reach for ones already gone (Rust aborts then: exit code 0xC0000409)
     let app = APP.with(|a| a.borrow_mut().take());
@@ -473,6 +474,13 @@ fn paste_into(dest: Option<&WString>, origin: &str) {
     if f.moved && !app_paths::test_mode() {
         crate::sys::clipboard_clear();
     }
+}
+
+/// Files dragged in Explorer and dropped on a folder, Choppy's to copy or move (on the UI thread).
+fn on_explorer_drop(files: Vec<WString>, dest: WString, moved: bool) {
+    let Some(spec) = new_spec(if moved { OpKind::Move } else { OpKind::Copy }, &files, &dest, "Drag and drop") else { return };
+    manager().enqueue(spec);
+    show_main(true);
 }
 
 /// The Ctrl+V hook took a paste in this Explorer window (on the UI thread).
@@ -1010,6 +1018,7 @@ pub fn quit_from_tray() {
         }
         m.cancel_all();
         paste_hook::stop();
+        drag_hook::stop();
         win::tray_remove();
         with(|a| a.tray = false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1051,10 +1060,15 @@ pub fn apply_takeover() {
         if !app_paths::test_mode() {
             paste_hook::start(Some(on_explorer_paste), false);
         }
+        // drag and drop in Explorer (a test-mode Choppy only when its test asks for it)
+        if !app_paths::test_mode() || std::env::var_os("CHOPPY_TEST_DRAG").is_some() {
+            drag_hook::start(on_explorer_drop);
+        }
         schedule_warm_up();
         crate::update::start();
     } else {
         paste_hook::stop();
+        drag_hook::stop();
         let busy = manager().busy();
         let resident = with(|a| a.resident).unwrap_or(false);
         if resident && !busy && with(|a| a.tray).unwrap_or(false) {

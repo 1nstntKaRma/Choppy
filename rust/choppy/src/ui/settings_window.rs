@@ -439,10 +439,10 @@ impl Content for SettingsContent {
                                 Some(
                                     grid(&[Len::Px(NAME_COL), Len::Star(1.0)], &[])
                                         .child(head("Default file manager").vcenter())
-                                        .child(sub("Ctrl+V in Explorer opens Choppy").vcenter().m(0.0, 0.0, 0.0, 0.0).col(1)),
+                                        .child(sub("Ctrl+V and drag and drop use Choppy").vcenter().m(0.0, 0.0, 0.0, 0.0).col(1)),
                                 ),
                             )
-                            .tip("Off: Windows' own copy stays the default; use right-click \"Paste with Choppy\". Drag and drop always stays Windows' own copy."),
+                            .tip("On: Ctrl+V and drag and drop of files in Explorer and on the desktop use Choppy (a right-button drag stays Windows'). Off: Windows' own copy stays the default; use right-click \"Paste with Choppy\"."),
                         )
                         .child(
                             text("Another copier that takes Ctrl+V is closed while this is on (off brings it back).", sf(13.0, NORMAL), WARN)

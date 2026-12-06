@@ -55,6 +55,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Kernel",                     # the crash filter's EXCEPTION_POINTERS (a crash revives the tray Choppy)
     # 2.02: is there a newer release? (Windows' own HTTP; the update itself is a PowerShell script)
     "Win32_Networking_WinHttp",
+    # 2.06: drag and drop in Explorer goes to Choppy (a drop target, what is under the cursor)
+    "Win32_System_SystemServices",             # MODIFIERKEYS_FLAGS (IDropTarget)
+    "Win32_UI_Accessibility",                  # WinEvents (a window takes the mouse), UI Automation (the item under the cursor)
 ] }
 # Vector2 / Matrix3x2 in the Direct2D calls (part of the `windows` family, already in the lock file for look test A)
 windows-numerics = "0.3"
+# the COM object macro (#[implement]: the drop target of drag and drop) names this crate itself; part of `windows`, in
+# the lock file already
+windows-core = "0.62"

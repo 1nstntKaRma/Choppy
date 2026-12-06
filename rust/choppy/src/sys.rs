@@ -4,6 +4,7 @@
 
 mod bench;
 mod device;
+pub mod drag;
 mod file;
 pub mod gfx;
 mod hook;

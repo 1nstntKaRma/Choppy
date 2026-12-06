@@ -9,7 +9,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_System, IFolderView, IPersistFolder2,
+    FOLDERID_Desktop, FOLDERID_ProgramFiles, FOLDERID_PublicDesktop, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_System, IFolderView, IPersistFolder2,
     IShellBrowser, IShellWindows, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLAGS, SHChangeNotify,
     SHGetKnownFolderPath, SHGetNameFromIDList, SHUpdateImageW, SIGDN_FILESYSPATH, ShellWindows, Shell_GetCachedImageIndexW,
 };
@@ -169,6 +169,8 @@ fn call(d: &IDispatch, name: &str, flags: DISPATCH_FLAGS, mut args: Vec<VARIANT>
 /// AppData, System32, Program Files (64-bit, as the AnyCPU C#). "" when Windows doesn't say (as .NET).
 pub enum Folder {
     Desktop,
+    /// the desktop's shared icons (C:\Users\Public\Desktop): Explorer shows them on everyone's desktop
+    PublicDesktop,
     Programs,
     AppData,
     System,
@@ -178,6 +180,7 @@ pub enum Folder {
 pub fn known_folder(f: Folder) -> WString {
     let id = match f {
         Folder::Desktop => &FOLDERID_Desktop,
+        Folder::PublicDesktop => &FOLDERID_PublicDesktop,
         Folder::Programs => &FOLDERID_Programs,
         Folder::AppData => &FOLDERID_RoamingAppData,
         Folder::System => &FOLDERID_System,
