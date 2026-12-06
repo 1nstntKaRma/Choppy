@@ -297,6 +297,88 @@ pub fn disk_number(dn: StorageDeviceNumber) -> i32 {
     if dn.device_type == FILE_DEVICE_DISK && dn.device_number >= 0 { dn.device_number } else { -1 }
 }
 
+/// The device a copy works on at a path, so that copies with no device in common can run side by side (they don't
+/// slow each other down). Found quickly and without touching any file or the network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Device {
+    /// A physical disk (its number), inside the PC or on USB.
+    Disk(i32),
+    /// The network: every share counts as one, as they all go through the PC's line.
+    Network,
+    /// A RAM disk (its root).
+    Ram(WString),
+    /// Can't tell what is behind it (a disk made of a file or of other disks, a drive with no disk number, a disc):
+    /// it shares with everything, so a copy there runs alone.
+    Any,
+}
+
+impl Device {
+    pub fn shares_with(&self, o: &Device) -> bool {
+        matches!(self, Device::Any) || matches!(o, Device::Any) || self == o
+    }
+}
+
+/// The device behind `path` (a file or folder, there or not yet).
+pub fn device_of(path: &WString) -> Device {
+    let short = paths::to_short(path);
+    if short.starts_with(r"\\") {
+        return Device::Network;
+    }
+    // the volume: a folder can be another drive's mount point
+    let mut root = None;
+    let mut p = Some(short);
+    while let Some(q) = p {
+        if let Some(r) = sys::get_volume_path_name(&q) {
+            root = Some(r);
+            break;
+        }
+        p = paths::parent(&q);
+    }
+    let Some(mut root) = root else { return Device::Any };
+    if !root.ends_with("\\") {
+        root += "\\";
+    }
+    if root.starts_with(r"\\") {
+        return Device::Network;
+    }
+    match sys::get_drive_type(&root) {
+        sys::DRIVE_REMOTE => Device::Network,
+        sys::DRIVE_RAMDISK => Device::Ram(root.to_upper_invariant()),
+        sys::DRIVE_FIXED | sys::DRIVE_REMOVABLE => disk_of(&root),
+        _ => Device::Any,
+    }
+}
+
+/// The physical disk under a local volume: its number, unless the disk is made of a file or of other disks (a VHD,
+/// Storage Spaces) or doesn't say what it is.
+fn disk_of(root: &WString) -> Device {
+    let dev = if root.len() == 3 && root.at(1) == b':' as u16 {
+        Some(w(r"\\.\") + &root.slice(0, 2))
+    } else {
+        sys::get_volume_name_for_mount_point(root).map(|vn| vn.trim_end_char('\\'))
+    };
+    let Some(dev) = dev else { return Device::Any };
+    let Ok(h) = sys::create_file(&dev, 0, sys::FILE_SHARE_READ | sys::FILE_SHARE_WRITE, sys::OPEN_EXISTING, 0) else {
+        return Device::Any;
+    };
+    let disk = StorageDeviceNumber::query(&h).map(disk_number).unwrap_or(-1);
+    if disk < 0 {
+        return Device::Any;
+    }
+    // STORAGE_DEVICE_DESCRIPTOR (StorageDeviceProperty): BusType at +28
+    let q = [0u8; 12];
+    let mut dd = [0u8; 36];
+    let (ok, ret) = sys::device_io_control(&h, sys::IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut dd);
+    if !(ok || ret >= 32) {
+        return Device::Any;
+    }
+    match i32::from_le_bytes(dd[28..32].try_into().unwrap()) {
+        // unknown, virtual, a file-backed virtual disk, Storage Spaces
+        0 | 14 | 15 | 16 => Device::Any,
+        _ => Device::Disk(disk),
+    }
+}
+
 /// Round trip of one metadata call to the share (best of 3). Tailscale to the NAS was ~9 ms.
 pub fn measure_rtt(long_path: &WString) -> f64 {
     let mut p = Some(long_path.clone());

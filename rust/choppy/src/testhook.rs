@@ -56,6 +56,12 @@ impl Drop for TestHook {
     }
 }
 
+/// The copy window number `n` (1 = the main one).
+fn nth_main(n: &str) -> Option<Rc<std::cell::RefCell<crate::ui::main_window::MainWindow>>> {
+    let i = n.trim().parse::<usize>().ok()?.checked_sub(1)?;
+    crate::app::main_windows().get(i).cloned()
+}
+
 /// A line for the tests in <dir>\out.txt (what the app would have done: "power off").
 pub fn note(dir: &Path, line: &str) {
     append(&dir.join("out.txt"), &format!("{line}\r\n"));
@@ -119,16 +125,35 @@ fn run(line: &str) -> String {
                 "settings" => shot(crate::app::with(|a| a.settings.clone()).flatten(), &file),
                 "dialog" => shot(crate::app::top_dialog(), &file),
                 "benchmark" => shot(crate::app::with(|a| a.bench.clone()).flatten(), &file),
+                // "main#2": the second copy window (a copy beside another)
+                w if w.starts_with("main#") => shot(nth_main(&w[5..]), &file),
                 _ => shot(crate::app::main_window(), &file),
             };
             if ok { "ok".into() } else { "no window".into() }
         }
         "press" => {
-            let Some(m) = crate::app::main_window() else { return "no main window".into() };
+            // "press #2 pause": in the second copy window
+            let (m, what) = match arg.trim().strip_prefix('#').and_then(|r| r.split_once(' ')) {
+                Some((n, what)) => (nth_main(n), what),
+                None => (crate::app::main_window(), arg.trim()),
+            };
+            let Some(m) = m else { return "no main window".into() };
             let Ok(mut m) = m.try_borrow_mut() else { return "busy".into() };
             let Window { host, c } = &mut *m;
-            c.press_for_test(host, arg.trim());
+            c.press_for_test(host, what.trim());
             "ok".into()
+        }
+        "windows" => {
+            // the copy windows and what each shows: "2 | Copying 41% D:\x | Copying 12% X:\y"
+            let ws = crate::app::main_windows();
+            let mut out = ws.len().to_string();
+            for w in ws.iter() {
+                out += &match w.try_borrow() {
+                    Ok(m) => format!(" | {}", m.c.summary_for_test(&m.host)),
+                    Err(_) => " | busy".into(),
+                };
+            }
+            out
         }
         "conflict" => {
             let Some(w) = crate::app::with(|a| a.conflict.clone()).flatten() else { return "no conflict window".into() };

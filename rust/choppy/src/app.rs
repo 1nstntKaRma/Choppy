@@ -34,7 +34,8 @@ use crate::wstr::WString;
 pub struct App {
     pub gfx: Rc<Gfx>,
     pub manager: Arc<JobManager>,
-    pub main: Option<Rc<RefCell<MainWindow>>>,
+    /// The copy windows: the main one first, then one per copy that runs beside another.
+    pub mains: Vec<Rc<RefCell<MainWindow>>>,
     pub settings: Option<Rc<RefCell<SettingsWindow>>>,
     pub bench: Option<Rc<RefCell<BenchWindow>>>,
     pub conflict: Option<Rc<RefCell<ConflictWindow>>>,
@@ -72,23 +73,128 @@ pub fn elevated() -> bool {
     with(|a| a.elevated).unwrap_or(false)
 }
 
+/// The main copy window (the first one).
 pub fn main_window() -> Option<Rc<RefCell<MainWindow>>> {
-    with(|a| a.main.clone()).flatten()
+    with(|a| a.mains.first().cloned()).flatten()
 }
 
-/// Runs `f` on the copy window when there is one; when it is busy (its own click started this), right after.
-pub fn with_main(f: impl Fn(&mut MainWindow) + 'static) {
-    let Some(w) = main_window() else { return };
-    match w.try_borrow_mut() {
-        Ok(mut m) => f(&mut m),
-        Err(_) => win::post_local(Box::new(move || {
-            if let Some(w) = main_window()
-                && let Ok(mut m) = w.try_borrow_mut()
-            {
-                f(&mut m);
+/// Every copy window, the main one first.
+pub fn main_windows() -> Vec<Rc<RefCell<MainWindow>>> {
+    with(|a| a.mains.clone()).unwrap_or_default()
+}
+
+/// Runs `f` on every copy window (a busy one right after).
+pub fn with_mains(f: impl Fn(&mut MainWindow) + 'static) {
+    let f = Rc::new(f);
+    for w in main_windows() {
+        match w.try_borrow_mut() {
+            Ok(mut m) => f(&mut m),
+            Err(_) => {
+                let (f, w) = (f.clone(), Rc::downgrade(&w));
+                win::post_local(Box::new(move || {
+                    if let Some(w) = w.upgrade()
+                        && let Ok(mut m) = w.try_borrow_mut()
+                    {
+                        f(&mut m);
+                    }
+                }));
             }
-        })),
+        }
     }
+}
+
+/// Runs `f` on the copy window `owner` (or the main one), right after this.
+pub fn with_window(owner: Option<Win>, f: impl Fn(&mut MainWindow) + 'static) {
+    win::post_local(Box::new(move || {
+        let w = main_windows().into_iter().find(|w| w.try_borrow().is_ok_and(|m| Some(m.host.win) == owner)).or_else(main_window);
+        if let Some(w) = w
+            && let Ok(mut m) = w.try_borrow_mut()
+        {
+            f(&mut m);
+        }
+    }));
+}
+
+/// The copy window that shows `job` (else the main one).
+fn window_of(job: &Arc<CopyJob>) -> Option<Rc<RefCell<MainWindow>>> {
+    main_windows().into_iter().find(|w| w.try_borrow().is_ok_and(|m| m.c.shows(job))).or_else(main_window)
+}
+
+fn win_of(job: &Arc<CopyJob>) -> Option<Win> {
+    window_of(job).and_then(|m| m.try_borrow().ok().map(|m| m.host.win))
+}
+
+/// A running copy that no window shows (the caller's own window, busy now, shows `mine`).
+pub fn unshown_job(mine: Option<&Arc<CopyJob>>) -> Option<Arc<CopyJob>> {
+    let wins = main_windows();
+    manager().running().into_iter().filter(|j| !j.is_finished()).find(|j| {
+        !mine.is_some_and(|m| Arc::ptr_eq(m, j)) && !wins.iter().any(|w| w.try_borrow().is_ok_and(|m| m.c.shows(j)))
+    })
+}
+
+/// The copy windows follow the running copies (see place_jobs): once the manager's changes have settled.
+fn windows_follow() {
+    thread_local! {
+        static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if PENDING.with(|p| p.replace(true)) {
+        return;
+    }
+    win::post_local(Box::new(|| {
+        PENDING.with(|p| p.set(false));
+        place_jobs();
+        with_mains(|w| {
+            let Window { host, c } = w;
+            c.on_manager_changed(host);
+        });
+    }));
+}
+
+/// Every running copy is on screen: one no window shows goes to a window whose copy ended (and whose report isn't
+/// held by its problems); with none, and every window busy with a copy that runs, to a new window beside them. A
+/// report held on screen keeps the copy for its "Next copy ›". One copy at a time: the one window goes from copy to
+/// copy, as before.
+fn place_jobs() {
+    for job in manager().running().into_iter().filter(|j| !j.is_finished()) {
+        let wins = main_windows();
+        if wins.is_empty() || wins.iter().any(|w| w.try_borrow().map(|m| m.c.shows(&job)).unwrap_or(true)) {
+            // no window yet (show_main makes the first one), or shown (a busy window is asked again later)
+            continue;
+        }
+        if let Some(w) = wins.iter().find(|w| w.try_borrow().is_ok_and(|m| m.c.free())) {
+            if let Ok(mut m) = w.try_borrow_mut() {
+                let Window { host, c } = &mut *m;
+                c.take(host, job);
+            }
+            continue;
+        }
+        if wins.iter().any(|w| w.try_borrow().is_ok_and(|m| m.c.job_finished())) {
+            continue;
+        }
+        let near = wins.last().and_then(|w| w.try_borrow().ok().map(|m| m.host.win));
+        let Some(w) = main_window::create_near(manager(), near) else { continue };
+        with(|a| a.mains.push(w.clone()));
+        let park = crate::testhook::park();
+        if let Ok(mut m) = w.try_borrow_mut() {
+            let Window { host, c } = &mut *m;
+            c.take(host, job);
+            c.loaded(host);
+            host.paint(c);
+            host.win.show_drawn(!park);
+        }
+    }
+}
+
+/// The window of a copy that just started comes up (lift: above every other window for a moment).
+fn show_job_window(job: &Arc<CopyJob>, lift: bool) {
+    if main_windows().is_empty() {
+        return show_main(lift);
+    }
+    place_jobs();
+    let Some(w) = window_of(job) else { return };
+    let Ok(mut m) = w.try_borrow_mut() else { return };
+    let Window { host, c } = &mut *m;
+    bring_up(host, c, lift);
 }
 
 /// App.Start: runs this Choppy (instance::claim got the mutex first): the UI thread, the job manager wired to the
@@ -114,7 +220,7 @@ pub fn run(args: &[WString], mutex: crate::sys::NamedMutex, pipe_name: &str, ele
         *a.borrow_mut() = Some(App {
             gfx,
             manager,
-            main: None,
+            mains: Vec::new(),
             settings: None,
             bench: None,
             conflict: None,
@@ -239,8 +345,9 @@ fn make_manager() -> Arc<JobManager> {
         if j.spec.handoff_path.is_some() {
             crate::engine::handoff::report(j); // keeps the user's Choppy up to date
         }
-        // a new copy: the window comes up on top
-        win::post(Box::new(|| show_main(true)));
+        // a new copy: its window comes up on top
+        let j = j.clone();
+        win::post(Box::new(move || show_job_window(&j, true)));
     }));
     m.all_done = Some(Arc::new(|last| {
         let last = last.cloned();
@@ -251,12 +358,7 @@ fn make_manager() -> Arc<JobManager> {
         }))
     }));
     let m = Arc::new(m);
-    m.on_changed(Arc::new(|| {
-        with_main(|w| {
-            let Window { host, c } = w;
-            c.on_manager_changed(host);
-        })
-    }));
+    m.on_changed(Arc::new(windows_follow));
     m
 }
 
@@ -432,7 +534,7 @@ pub fn show_main(lift: bool) {
         None => {
             with(|a| a.window_built = true);
             let Some(w) = main_window::create(manager()) else { return };
-            with(|a| a.main = Some(w.clone()));
+            with(|a| a.mains.push(w.clone()));
             if let Ok(mut m) = w.try_borrow_mut() {
                 let Window { host, c } = &mut *m;
                 c.loaded(host);
@@ -440,8 +542,23 @@ pub fn show_main(lift: bool) {
             w
         }
     };
+    // the other copy windows (closed to the tray while their copy runs) come back too
+    for o in main_windows().iter().skip(1) {
+        if let Ok(mut m) = o.try_borrow_mut() {
+            let Window { host, c } = &mut *m;
+            if !host.win.is_visible() && !c.job_finished() {
+                host.paint(c);
+                host.win.show_drawn(!park);
+            }
+        }
+    }
     let Ok(mut m) = w.try_borrow_mut() else { return };
     let Window { host, c } = &mut *m;
+    bring_up(host, c, lift);
+}
+
+fn bring_up(host: &mut crate::ui::host::Host, c: &mut crate::ui::main_window::MainContent, lift: bool) {
+    let park = crate::testhook::park();
     if lift && !park {
         host.win.set_topmost(true); // before Show: it appears on top, not behind Explorer
     }
@@ -475,7 +592,7 @@ fn schedule_warm_up() {
 }
 
 fn warm_up() {
-    if with(|a| a.window_built || a.main.is_some()).unwrap_or(true) {
+    if with(|a| a.window_built || !a.mains.is_empty()).unwrap_or(true) {
         return;
     }
     with(|a| a.window_built = true);
@@ -556,7 +673,7 @@ pub fn top_dialog() -> Option<Rc<RefCell<DialogWindow>>> {
 
 pub fn main_closed() {
     win::post_local(Box::new(|| {
-        with(|a| a.main = None);
+        with(|a| a.mains.retain(|w| w.try_borrow().map(|w| !w.host.closed).unwrap_or(true)));
         maybe_exit();
     }));
 }
@@ -596,7 +713,7 @@ fn shut_down_if_asked(last: Option<Arc<CopyJob>>) {
         return;
     }
     set_shut_down(false);
-    with_main(|w| w.host.invalidate());
+    with_mains(|w| w.host.invalidate());
     if last.is_some_and(|j| j.phase() == crate::engine::model::JobPhase::Canceled) {
         return;
     }
@@ -625,14 +742,14 @@ fn power_off() {
 /// Exits when nothing is left to do (not in tray mode).
 pub fn maybe_exit() {
     // no window left: the texts laid out for them go too (a Choppy in the tray waits small)
-    if with(|a| a.main.is_none() && a.settings.is_none() && a.bench.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
+    if with(|a| a.mains.is_empty() && a.settings.is_none() && a.bench.is_none() && a.dialogs.is_empty() && a.conflict.is_none()).unwrap_or(false) {
         gfx().forget_texts();
     }
     let quit = with(|a| {
         if a.resident || a.manager.busy() {
             return false;
         }
-        if a.main.is_some() || a.settings.is_some() || a.bench.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
+        if !a.mains.is_empty() || a.settings.is_some() || a.bench.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
             return false;
         }
         if a.hook.is_some() && !a.quit_requested {
@@ -648,7 +765,19 @@ pub fn maybe_exit() {
 
 // ================= engine questions (from copy threads) =================
 
+/// One question at a time: copies running side by side take turns (a conflict, low space, administrator rights).
+static QUESTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn question_turn() -> std::sync::MutexGuard<'static, ()> {
+    QUESTION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ask_conflict(job: &Arc<CopyJob>, info: &ConflictInfo) -> Option<ConflictAnswer> {
+    let _turn = question_turn();
+    if job.is_canceled() {
+        // canceled while it waited for its turn
+        return Some(ConflictAnswer { choice: ConflictPolicy::Skip, apply_to_all: true, cancel_job: true });
+    }
     let (tx, rx) = mpsc::channel::<ConflictAnswer>();
     let inc = Incoming {
         incoming_path: info.incoming_path.to_string_lossy(),
@@ -660,13 +789,13 @@ fn ask_conflict(job: &Arc<CopyJob>, info: &ConflictInfo) -> Option<ConflictAnswe
         remaining: info.remaining,
         op: info.op,
     };
-    let _ = job;
-    win::post(Box::new(move || open_conflict(inc, tx)));
+    let job = job.clone();
+    win::post(Box::new(move || open_conflict(inc, tx, &job)));
     Some(rx.recv().unwrap_or(ConflictAnswer { choice: ConflictPolicy::Skip, apply_to_all: false, cancel_job: false }))
 }
 
-fn open_conflict(inc: Incoming, tx: mpsc::Sender<ConflictAnswer>) {
-    let owner = main_window().and_then(|m| m.try_borrow().ok().map(|m| m.host.win)).filter(|w| w.is_visible());
+fn open_conflict(inc: Incoming, tx: mpsc::Sender<ConflictAnswer>, job: &Arc<CopyJob>) {
+    let owner = win_of(job).filter(|w| w.is_visible());
     if let Some(w) = conflict_window::create(inc, owner, tx) {
         with(|a| a.conflict = Some(w));
     }
@@ -696,22 +825,28 @@ pub fn with_bench(f: impl FnOnce(&mut crate::ui::bench_window::BenchContent, &mu
 
 pub fn conflict_closed() {
     win::post_local(Box::new(|| {
-        with(|a| a.conflict = None);
+        // only the closed one: the next question (another copy's, or the same copy's next file) may already be open
+        with(|a| a.conflict = a.conflict.take().filter(|w| w.try_borrow().map(|w| !w.host.closed).unwrap_or(true)));
         maybe_exit();
     }));
 }
 
 fn ask_low_space(job: &Arc<CopyJob>, need: i64, free: i64) -> bool {
+    let _turn = question_turn();
+    if job.is_canceled() {
+        return false;
+    }
     let (tx, rx) = mpsc::channel::<bool>();
     let dest = paths::to_short(&job.spec.dest).to_string_lossy();
+    let job = job.clone();
     win::post(Box::new(move || {
-        show_main(false);
+        show_job_window(&job, false);
         let text = format!(
             "This copy needs {} and {dest} has {} free. Files that replace existing ones need less. Copy anyway?",
             format::size(need),
             format::size(free)
         );
-        dialogs::ask(main_win(), "Not enough free space", &text, "Copy anyway", "Cancel", move |go| {
+        dialogs::ask(win_of(&job), "Not enough free space", &text, "Copy anyway", "Cancel", move |go| {
             let _ = tx.send(go);
         });
     }));
@@ -720,13 +855,18 @@ fn ask_low_space(job: &Arc<CopyJob>, need: i64, free: i64) -> bool {
 
 /// The destination only lets administrators add files: copy the rest as administrator? (once per copy)
 fn ask_elevate(job: &Arc<CopyJob>) -> bool {
+    let _turn = question_turn();
+    if job.is_canceled() {
+        return false;
+    }
     let (tx, rx) = mpsc::channel::<bool>();
     let dest = paths::to_short(&job.spec.dest).to_string_lossy();
     let verb = if job.spec.op == OpKind::Move { "Move" } else { "Copy" };
+    let job = job.clone();
     win::post(Box::new(move || {
-        show_main(false);
+        show_job_window(&job, false);
         let text = format!("{dest}\n{verb} as administrator? The rest of this {} goes on in its own window.", verb.to_lowercase());
-        dialogs::ask(main_win(), "This folder needs administrator rights", &text, &format!("{verb} as administrator"), "No", move |go| {
+        dialogs::ask(win_of(&job), "This folder needs administrator rights", &text, &format!("{verb} as administrator"), "No", move |go| {
             let _ = tx.send(go);
         });
     }));
@@ -746,7 +886,7 @@ fn offer_resume() {
     }
     let m = manager();
     let mut known: std::collections::HashSet<String> = m.waiting_snapshot().iter().map(|s| s.id.clone()).collect();
-    if let Some(c) = m.current() {
+    for c in m.running() {
         known.insert(c.spec.id.clone());
     }
     let list: Vec<JobSpec> =
@@ -820,15 +960,16 @@ pub fn tray_balloon(text: &str) {
 pub fn quit_from_tray() {
     let go = || {
         let m = manager();
-        m.cancel_current();
+        // the waiting ones first, so none starts as the running ones end
         for s in m.waiting_snapshot() {
             m.remove(&s);
         }
+        m.cancel_all();
         paste_hook::stop();
         win::tray_remove();
         with(|a| a.tray = false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while m.current().is_some_and(|c| !c.is_finished()) && std::time::Instant::now() < deadline {
+        while m.running().iter().any(|c| !c.is_finished()) && std::time::Instant::now() < deadline {
             crate::sys::sleep_ms(50);
         }
         win::quit(0);
@@ -847,7 +988,7 @@ pub fn quit_from_tray() {
 /// The test hook's "quit".
 pub fn quit_for_test() {
     with(|a| a.quit_requested = true);
-    manager().cancel_current();
+    manager().cancel_all();
     win::quit(0);
 }
 

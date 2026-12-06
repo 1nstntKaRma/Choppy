@@ -21,7 +21,7 @@ use crate::engine::usb_link;
 use crate::engine::volume_probe::VolumeInfo;
 use crate::job_manager::JobManager;
 use crate::sys::gfx::{Argb, Image, TextAlign};
-use crate::sys::win::{self, Spec};
+use crate::sys::win::{self, Spec, Win};
 use crate::ui::controls::{PathText, SpeedGraph, donut, drive_icon};
 use crate::ui::format;
 use crate::ui::host::{Content, Host, Place, Sizing, T_USER, Window};
@@ -216,19 +216,54 @@ impl MainContent {
 
     // ================= job binding =================
 
+    /// The copies changed. Which copy a window shows is the app's call (app::place_jobs: a new copy goes to a window
+    /// whose copy ended, or to a window of its own when it runs beside another); a window with none yet shows the
+    /// copy that runs, or the last one that ended.
     pub fn on_manager_changed(&mut self, h: &mut Host) {
-        let cur = self.manager.current().or_else(|| self.manager.last_finished());
-        let same = match (&cur, &self.job) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same && !self.pinned() {
+        if self.job.is_none() {
+            let cur = self.manager.current().or_else(|| self.manager.last_finished());
             self.show_job(cur);
         }
         self.refresh_queue();
         self.tick(h);
         self.update_close_button();
+        self.close_when_free();
+    }
+
+    /// This window shows `job`.
+    pub fn shows(&self, job: &Arc<CopyJob>) -> bool {
+        self.job.as_ref().is_some_and(|j| Arc::ptr_eq(j, job))
+    }
+
+    /// Its copy ended and nothing holds its report on screen: it can show the next copy.
+    pub fn free(&self) -> bool {
+        self.job.as_ref().is_none_or(|j| j.is_finished()) && !self.pinned()
+    }
+
+    /// Its copy ended (its report is on screen).
+    pub fn job_finished(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.is_finished())
+    }
+
+    /// Shows `job` from now on (a new copy).
+    pub fn take(&mut self, h: &mut Host, job: Arc<CopyJob>) {
+        self.show_job(Some(job));
+        self.tick(h);
+        self.update_close_button();
+    }
+
+    /// A clean report that waited because another copy was queued closes as set (Close at completion) once no copy
+    /// waits any more - another window may have taken that copy.
+    fn close_when_free(&mut self) {
+        if self.close_at.is_some() || !self.report_shown || self.manager.has_waiting() {
+            return;
+        }
+        let Some(j) = &self.job else { return };
+        let clean = j.phase() == JobPhase::Done && j.failed_files.load(SeqCst) == 0 && j.skipped_files.load(SeqCst) == 0;
+        let s = Settings::current();
+        if clean && s.close_when_done && auto_close_allowed() {
+            self.close_at = Some(Instant::now() + Duration::from_secs(s.close_after_seconds.max(0) as u64));
+        }
     }
 
     fn update_close_button(&mut self) {
@@ -236,22 +271,21 @@ impl MainContent {
         if !j.is_finished() {
             return;
         }
-        let next = self.manager.current();
-        self.v.cancel_text = if next.as_ref().is_some_and(|n| !Arc::ptr_eq(n, j)) { "Next copy ›".into() } else { "Close".into() };
+        let next = crate::app::unshown_job(Some(j));
+        self.v.cancel_text = if next.is_some() { "Next copy ›".into() } else { "Close".into() };
     }
 
-    /// Report "Close": go on to the copy that is running now, or close the window.
+    /// Report "Close": go on to a running copy no window shows, or close the window.
     fn leave_report(&mut self, h: &mut Host) {
         if let Some(j) = &self.job {
             self.dismissed.insert(key(j));
         }
-        let next = self.manager.current();
-        match next {
-            Some(n) if !self.job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &n)) => {
+        match crate::app::unshown_job(self.job.as_ref()) {
+            Some(n) => {
                 self.show_job(Some(n));
                 self.tick(h);
             }
-            _ => h.close(),
+            None => h.close(),
         }
     }
 
@@ -563,7 +597,9 @@ impl MainContent {
             format!("{}%{} - Choppy", (frac * 100.0) as i64, speeds.as_ref().map(|s| format!(" · {s}")).unwrap_or_default())
         };
         h.win.set_title(&title);
-        if self.last_tray.is_none_or(|t| t.elapsed().as_millis() > 1000) {
+        // the tray tells the oldest running copy (one window speaks for it)
+        let lead = self.manager.current().is_none_or(|c| Arc::ptr_eq(&c, &j));
+        if lead && self.last_tray.is_none_or(|t| t.elapsed().as_millis() > 1000) {
             self.last_tray = Some(Instant::now());
             crate::app::set_tray_text(&if finished {
                 "Choppy".to_string()
@@ -1011,7 +1047,8 @@ impl MainContent {
         let Some(q) = h.rect_of(QUEUE) else { return };
         if self.queue_popup.is_none() {
             let spec = Spec { owner: Some(h.win), popup: true, ..Default::default() };
-            self.queue_popup = Window::create(&h.g, &spec, Sizing::ContentHeight(400.0), 0.0, QueueContent::default());
+            let q = QueueContent { owner: Some(h.win), ..Default::default() };
+            self.queue_popup = Window::create(&h.g, &spec, Sizing::ContentHeight(400.0), 0.0, q);
         }
         let Some(p) = &self.queue_popup else { return };
         let Ok(mut p) = p.try_borrow_mut() else { return };
@@ -1201,6 +1238,20 @@ impl MainContent {
             && !crate::engine::lock(&j.failed_items).is_empty()
         {
             self.manager.retry_failed(j);
+        }
+    }
+
+    /// The test hook's "windows": "Copying 41% visible D:\Backup" (phase, percent, shown or hidden, destination).
+    pub fn summary_for_test(&self, h: &Host) -> String {
+        match &self.job {
+            Some(j) => format!(
+                "{} {} {} {}",
+                j.phase().name(),
+                self.v.percent,
+                if h.win.is_visible() { "visible" } else { "hidden" },
+                paths::to_short(&j.spec.dest).to_string_lossy()
+            ),
+            None => "none".into(),
         }
     }
 
@@ -1731,6 +1782,8 @@ impl MainContent {
 
 #[derive(Default)]
 pub struct QueueContent {
+    /// The copy window it belongs to (a finished copy picked here shows there).
+    owner: Option<Win>,
     waiting: Vec<Arc<crate::engine::model::JobSpec>>,
     finished: Vec<Arc<CopyJob>>,
     scroll: f64,
@@ -1795,7 +1848,7 @@ impl Content for QueueContent {
             && let Some(f) = self.finished.get((id - Q_ROW) as usize).cloned()
         {
             h.win.hide();
-            crate::app::with_main(move |m| {
+            crate::app::with_window(self.owner, move |m| {
                 let Window { host, c } = m;
                 c.show_finished(host, f.clone());
             });
@@ -1810,15 +1863,40 @@ impl Content for QueueContent {
 
 /// Makes the copy window (hidden) for `manager`.
 pub fn create(manager: Arc<JobManager>) -> Option<Rc<RefCell<MainWindow>>> {
+    create_near(manager, None)
+}
+
+/// Makes a copy window (hidden); `near` = beside another copy window: a little lower and to the right of it, so both
+/// can be seen (a copy that runs at the same time as that one).
+pub fn create_near(manager: Arc<JobManager>, near: Option<Win>) -> Option<Rc<RefCell<MainWindow>>> {
     let g = crate::app::gfx();
     let spec = Spec { title: "Choppy".into(), minimize: true, taskbar: !crate::testhook::park(), ..Default::default() };
     let w = Window::create(&g, &spec, Sizing::ContentHeight(WIDTH), 46.0, MainContent::new(manager))?;
     {
         let mut m = w.borrow_mut();
         let Window { host, c } = &mut *m;
-        let at = if crate::testhook::park() { Place::At(-32000, 0) } else { Place::Screen };
+        let park = crate::testhook::park();
+        let at = match near.filter(|n| n.exists() && !park) {
+            Some(n) => {
+                let (l, t, _, _) = n.rect();
+                let step = (36.0 * n.dpi() as f64 / 96.0).round() as i32;
+                Place::At(l + step, t + step)
+            }
+            None if park => Place::At(-32000, 0),
+            None => Place::Screen,
+        };
         c.set_icon(&host.g.clone(), crate::ui::icon_scale());
         host.place(c, at);
+        if near.is_some() && !park {
+            // still on its screen
+            let (l, t, r, b) = host.win.rect();
+            let (wa, _) = win::work_area_at(l + 8, t + 8);
+            let x = l.min(wa.2 - (r - l)).max(wa.0);
+            let y = t.min(wa.3 - (b - t)).max(wa.1);
+            if (x, y) != (l, t) {
+                host.win.move_to(x, y);
+            }
+        }
     }
     Some(w)
 }

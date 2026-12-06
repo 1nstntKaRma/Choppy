@@ -1,5 +1,7 @@
-//! Runs jobs one at a time in the order they came in (JobManager.cs): two copies fighting over the same disk or line
-//! are slower than one after the other. Every queued job is on disk until it ends, so a crash can be resumed.
+//! Runs jobs in the order they came in (JobManager.cs), and side by side when they share no drive: two copies
+//! fighting over the same disk or line are slower than one after the other, two on different disks are not. A job
+//! waits while an earlier one shares a drive with it (running or waiting), so the copies on any one drive still go
+//! one at a time in their order. Every queued job is on disk until it ends, so a crash can be resumed.
 #![deny(unsafe_code)]
 
 use std::sync::{Arc, Mutex, Weak};
@@ -7,7 +9,10 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::engine::copy_job::CopyJob;
 use crate::engine::lock;
 use crate::engine::model::{ConflictAnswer, ConflictInfo, ConflictPolicy, FileItem, JobPhase, JobSpec};
+use crate::engine::paths;
 use crate::engine::settings::{Settings, journal};
+use crate::engine::volume_probe::{self, Device};
+use crate::wstr::WString;
 
 pub type AskFn = Arc<dyn Fn(&Arc<CopyJob>, &ConflictInfo) -> Option<ConflictAnswer> + Send + Sync>;
 pub type AskLowSpaceFn = Arc<dyn Fn(&Arc<CopyJob>, i64, i64) -> bool + Send + Sync>;
@@ -17,11 +22,65 @@ pub type AllDoneFn = Arc<dyn Fn(Option<&Arc<CopyJob>>) + Send + Sync>;
 /// Runs a piece of work on the UI thread (C#: Application.Current.Dispatcher.BeginInvoke).
 pub type DispatchFn = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
+/// The devices a job reads from and writes to (see volume_probe::Device).
+#[derive(Debug, Default)]
+pub struct Devices(Vec<Device>);
+
+impl Devices {
+    /// The devices of the sources (each folder they sit in, once) and of the destination.
+    pub fn of(spec: &JobSpec) -> Devices {
+        let mut folders: Vec<WString> = Vec::new();
+        for s in spec.sources.iter() {
+            let f = paths::parent(s).unwrap_or_else(|| s.clone());
+            if !folders.iter().any(|g| g.eq_ignore_case(&f)) {
+                folders.push(f);
+            }
+        }
+        folders.push(spec.dest.clone());
+        let mut d: Vec<Device> = Vec::new();
+        for f in folders.iter() {
+            let dev = volume_probe::device_of(f);
+            if !d.contains(&dev) {
+                d.push(dev);
+            }
+        }
+        Devices(d)
+    }
+
+    pub fn shares_with(&self, o: &Devices) -> bool {
+        self.0.iter().any(|a| o.0.iter().any(|b| a.shares_with(b)))
+    }
+}
+
+/// Unknown devices (still being found) share with everything.
+fn apart(a: &Option<Arc<Devices>>, b: &Option<Arc<Devices>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => !a.shares_with(b),
+        _ => false,
+    }
+}
+
+/// CHOPPY_SERIAL=1 (tests): one job at a time, as before 2.06.
+fn serial() -> bool {
+    std::env::var_os("CHOPPY_SERIAL").is_some_and(|v| v == "1")
+}
+
+struct Waiting {
+    spec: Arc<JobSpec>,
+    devices: Option<Arc<Devices>>,
+}
+
+struct Running {
+    job: Arc<CopyJob>,
+    devices: Option<Arc<Devices>>,
+}
+
 #[derive(Default)]
 struct State {
-    waiting: Vec<Arc<JobSpec>>,
+    waiting: Vec<Waiting>,
+    /// The jobs started and not yet ended, oldest first.
+    running: Vec<Running>,
     finished: Vec<Arc<CopyJob>>,
-    current: Option<Arc<CopyJob>>,
     last_finished: Option<Arc<CopyJob>>,
 }
 
@@ -42,8 +101,13 @@ pub struct JobManager {
 }
 
 impl JobManager {
+    /// The oldest job that is running (the copy window's job when only one runs).
     pub fn current(&self) -> Option<Arc<CopyJob>> {
-        lock(&self.gate).current.clone()
+        lock(&self.gate).running.first().map(|r| r.job.clone())
+    }
+    /// Every job running now, oldest first.
+    pub fn running(&self) -> Vec<Arc<CopyJob>> {
+        lock(&self.gate).running.iter().map(|r| r.job.clone()).collect()
     }
     pub fn last_finished(&self) -> Option<Arc<CopyJob>> {
         lock(&self.gate).last_finished.clone()
@@ -61,10 +125,10 @@ impl JobManager {
     }
     pub fn busy(&self) -> bool {
         let g = lock(&self.gate);
-        g.current.as_ref().is_some_and(|c| !c.is_finished()) || !g.waiting.is_empty()
+        g.running.iter().any(|r| !r.job.is_finished()) || !g.waiting.is_empty()
     }
     pub fn waiting_snapshot(&self) -> Vec<Arc<JobSpec>> {
-        lock(&self.gate).waiting.clone()
+        lock(&self.gate).waiting.iter().map(|w| w.spec.clone()).collect()
     }
     /// The last 8 finished, the newest first.
     pub fn finished_snapshot(&self) -> Vec<Arc<CopyJob>> {
@@ -79,30 +143,25 @@ impl JobManager {
             }
         }
         journal::save_soon(&mut spec);
-        let start;
-        {
-            let mut g = lock(&self.gate);
-            g.waiting.push(Arc::new(spec));
-            start = g.current.as_ref().is_none_or(|c| c.is_finished());
-        }
-        if start {
-            self.start_next();
-        } else {
-            self.raise();
-        }
+        let spec = Arc::new(spec);
+        lock(&self.gate).waiting.push(Waiting { spec: spec.clone(), devices: None });
+        self.find_devices(spec);
+        self.schedule();
     }
 
-    pub fn remove(&self, spec: &Arc<JobSpec>) {
-        lock(&self.gate).waiting.retain(|s| !Arc::ptr_eq(s, spec));
+    pub fn remove(self: &Arc<Self>, spec: &Arc<JobSpec>) {
+        lock(&self.gate).waiting.retain(|w| !Arc::ptr_eq(&w.spec, spec));
         journal::remove(spec);
-        self.raise();
+        // a job that waited behind it may go now
+        self.schedule();
     }
 
-    pub fn cancel_current(&self) {
-        if let Some(c) = self.current()
-            && !c.is_finished()
-        {
-            c.cancel();
+    /// Cancels every running job (quitting Choppy).
+    pub fn cancel_all(&self) {
+        for j in self.running() {
+            if !j.is_finished() {
+                j.cancel();
+            }
         }
     }
 
@@ -123,37 +182,81 @@ impl JobManager {
         self.enqueue(spec);
     }
 
-    /// Speed limit changes apply to the running copy at once.
+    /// Speed limit changes apply to the running copies at once.
     pub fn apply_live_settings(&self) {
-        if let Some(c) = self.current()
-            && !c.is_finished()
-        {
-            c.set_speed_limit(Settings::current().speed_limit_mbps);
+        let mbps = Settings::current().speed_limit_mbps;
+        for j in self.running() {
+            if !j.is_finished() {
+                j.set_speed_limit(mbps);
+            }
         }
     }
 
-    fn start_next(self: &Arc<Self>) {
-        let spec;
+    /// The devices of a new job are found on a thread of their own (a drive that answers slowly holds up nothing);
+    /// until then the job counts as sharing with every other one.
+    fn find_devices(self: &Arc<Self>, spec: Arc<JobSpec>) {
+        if serial() {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("devices".into()).spawn(move || {
+            let d = Arc::new(Devices::of(&spec));
+            let Some(m) = me.upgrade() else { return };
+            match m.dispatch.clone() {
+                Some(dispatch) => dispatch(Box::new(move || m.devices_found(&spec, d))),
+                None => m.devices_found(&spec, d),
+            }
+        });
+    }
+
+    fn devices_found(self: &Arc<Self>, spec: &Arc<JobSpec>, d: Arc<Devices>) {
         {
             let mut g = lock(&self.gate);
-            if g.current.as_ref().is_some_and(|c| !c.is_finished()) {
+            if let Some(w) = g.waiting.iter_mut().find(|w| Arc::ptr_eq(&w.spec, spec)) {
+                w.devices = Some(d);
+            } else if let Some(r) = g.running.iter_mut().find(|r| Arc::ptr_eq(&r.job.spec, spec)) {
+                r.devices = Some(d);
+            } else {
                 return;
             }
-            if g.waiting.is_empty() {
-                g.current = None;
-                spec = None;
-            } else {
-                spec = Some(g.waiting.remove(0));
-            }
         }
-        let Some(spec) = spec else {
-            self.raise();
-            if let Some(h) = &self.all_done {
-                h(self.last_finished().as_ref());
-            }
-            return;
-        };
+        self.schedule();
+    }
 
+    /// Starts every waiting job that may start now: nothing runs (the first in line goes at once), or it shares no
+    /// device with a running job nor with a job waiting before it. Returns true when nothing is left to do.
+    fn schedule(self: &Arc<Self>) -> bool {
+        let mut started = Vec::new();
+        let idle;
+        {
+            let mut g = lock(&self.gate);
+            let mut i = 0;
+            while i < g.waiting.len() {
+                let w = &g.waiting[i];
+                let go = (i == 0 && g.running.is_empty())
+                    || (g.running.iter().all(|r| apart(&r.devices, &w.devices)) && g.waiting[..i].iter().all(|e| apart(&e.devices, &w.devices)));
+                if go {
+                    let w = g.waiting.remove(i);
+                    let job = self.make_job(w.spec);
+                    g.running.push(Running { job: job.clone(), devices: w.devices });
+                    started.push(job);
+                } else {
+                    i += 1;
+                }
+            }
+            idle = g.running.is_empty() && g.waiting.is_empty();
+        }
+        for job in started.iter() {
+            if let Some(st) = &self.job_started {
+                st(job);
+            }
+            job.start();
+        }
+        self.raise();
+        idle
+    }
+
+    fn make_job(self: &Arc<Self>, spec: Arc<JobSpec>) -> Arc<CopyJob> {
         let mut job = CopyJob::new(spec);
         let me: Weak<JobManager> = Arc::downgrade(self);
         let m = me.clone();
@@ -177,18 +280,13 @@ impl JobManager {
                 m.raise();
             }
         }));
-        let m = me.clone();
+        let m = me;
         job.on_finished(Arc::new(move |j| {
             if let Some(m) = m.upgrade() {
                 m.on_finished(j);
             }
         }));
-        lock(&self.gate).current = Some(job.clone());
-        if let Some(st) = &self.job_started {
-            st(&job);
-        }
-        job.start();
-        self.raise();
+        job
     }
 
     fn on_finished(self: &Arc<Self>, job: &Arc<CopyJob>) {
@@ -200,16 +298,19 @@ impl JobManager {
             let mut g = lock(&self.gate);
             g.finished.push(job.clone());
             g.last_finished = Some(job.clone());
-            if g.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, job)) {
-                g.current = None;
-            }
+            g.running.retain(|r| !Arc::ptr_eq(&r.job, job));
         }
-        match &self.dispatch {
-            Some(d) => {
-                let me = self.clone();
-                d(Box::new(move || me.start_next()));
+        let me = self.clone();
+        let next = move || {
+            if me.schedule()
+                && let Some(h) = &me.all_done
+            {
+                h(me.last_finished().as_ref());
             }
-            None => self.start_next(),
+        };
+        match &self.dispatch {
+            Some(d) => d(Box::new(next)),
+            None => next(),
         }
     }
 
