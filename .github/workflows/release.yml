@@ -1,6 +1,8 @@
 # Publishes a release for every push to main that brings a new VERSION (1.25 -> 1.26 = release v1.26 with
 # Choppy-v1.26.zip): builds on GitHub's servers (Rust, MSVC) with the self-test, packages the zip with
 # SHA256SUMS.txt, records build provenance (gh attestation verify) and creates the release and its tag.
+# It also writes the release's winget manifests (kept with the run) and, once the repository has a WINGET_TOKEN secret
+# (a GitHub token allowed to open pull requests), sends them to microsoft/winget-pkgs.
 # A push that keeps the version only builds and runs the self-test.
 name: Release
 
@@ -88,6 +90,19 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), ($lines -join "`n") + "`n")
           Get-Content SHA256SUMS.txt
 
+      - name: winget manifests
+        if: steps.ver.outputs.new == 'true'
+        shell: pwsh
+        run: |
+          .\.github\winget.ps1 -Version $env:VERSION -Zip "Choppy-v$env:VERSION.zip" -Out winget -Repo '${{ github.repository }}'
+          Get-ChildItem winget -Recurse -File | ForEach-Object { "--- $($_.Name)"; Get-Content $_.FullName }
+
+      - uses: actions/upload-artifact@v7
+        if: steps.ver.outputs.new == 'true'
+        with:
+          name: winget-manifests-v${{ env.VERSION }}
+          path: winget
+
       - uses: actions/attest-build-provenance@v4
         if: steps.ver.outputs.new == 'true'
         with:
@@ -110,3 +125,15 @@ jobs:
           Add-Content $notes $tail
           gh release create "v$env:VERSION" "Choppy-v$env:VERSION.zip" SHA256SUMS.txt Choppy.exe `
             --target '${{ github.sha }}' --title "Choppy v$env:VERSION" --notes-file $notes
+
+      - name: Send to winget
+        if: steps.ver.outputs.new == 'true'
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:WINGET_TOKEN) { "No WINGET_TOKEN secret: not sent. The manifests are in this run's artifacts."; exit 0 }
+          $dir = Get-ChildItem winget -Recurse -Directory | Where-Object Name -eq $env:VERSION | Select-Object -First 1
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          .\wingetcreate.exe submit $dir.FullName --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) { throw "wingetcreate submit failed ($LASTEXITCODE) - the release itself is out; send the manifests by hand" }

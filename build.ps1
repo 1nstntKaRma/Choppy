@@ -10,12 +10,15 @@
 #   .\build.ps1 -Shell RightClick     install / update, Default file manager off (only right-click "Paste with Choppy")
 #   .\build.ps1 -Shell Install        install / update, keep the user's choices (a first install turns Default file
 #                                     manager on), then open Choppy's settings
-#   .\build.ps1 -Shell Update         as Install, without opening the settings (Choppy's own "Update to vX" runs this)
+#   .\build.ps1 -Shell Update         as Install, without opening the settings (Choppy's own "Update to vX" runs this,
+#                                     and so does winget: bin\Choppy.exe --install)
 #   .\build.ps1 -Shell Revert        remove Choppy (Ultracopier's startup entry comes back if Choppy had parked it)
 #   .\build.ps1 -Shell Cancel         build only
 #   .\build.ps1 -NoBuild -Shell ...   only install / remove (uses bin\Choppy.exe)
 #
 # Everything is per user - %LOCALAPPDATA%\Programs\Choppy, a Start menu shortcut, HKCU - no administrator rights.
+# Choppy shows in Windows' list of apps (Settings > Apps, winget); removing it there runs the copy of this script kept
+# beside the installed exe (-NoBuild -Shell Revert).
 # Started elevated (for example from a tool that runs as administrator), the install still runs as the signed-in
 # user, through a one-time scheduled task: Choppy's Ctrl+V hook, clipboard and Explorer hand-off live in the
 # user's own session.
@@ -37,6 +40,7 @@ $interactive = [Environment]::UserInteractive -and -not ([Environment]::GetComma
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Choppy'
 $Installed = Join-Path $InstallDir 'Choppy.exe'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Choppy.lnk'
+$AppsEntry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Choppy'
 
 function Say([string]$Text, [string]$Color = 'Gray') {
     # the signed-in user's step runs hidden with its output in a file: plain text, so the first window can show it
@@ -139,6 +143,24 @@ function Copy-Patiently([string]$From, [string]$To) {
     }
 }
 
+# Windows' list of apps (Settings > Apps; winget finds the installed version here): Choppy's version, size and removal
+function Set-AppsEntry {
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $script = Join-Path $InstallDir 'build.ps1'
+    $remove = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$script`" -NoBuild -Shell Revert"
+    $quiet = "`"$ps`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -NoBuild -Shell Revert"
+    $kb = [int](((Get-ChildItem -LiteralPath $InstallDir -File | Measure-Object Length -Sum).Sum) / 1KB)
+    New-Item -Path $AppsEntry -Force | Out-Null
+    $text = [ordered]@{
+        DisplayName = 'Choppy'; DisplayVersion = $version; Publisher = '1nstntKaRma'; DisplayIcon = "$Installed,0"
+        InstallLocation = $InstallDir; InstallDate = (Get-Date -Format 'yyyyMMdd'); UninstallString = $remove
+        QuietUninstallString = $quiet; URLInfoAbout = "https://github.com/$Repo"; HelpLink = "https://github.com/$Repo/issues"
+    }
+    foreach ($k in $text.Keys) { New-ItemProperty -Path $AppsEntry -Name $k -Value $text[$k] -PropertyType String -Force | Out-Null }
+    $numbers = [ordered]@{ EstimatedSize = $kb; NoModify = 1; NoRepair = 1 }
+    foreach ($k in $numbers.Keys) { New-ItemProperty -Path $AppsEntry -Name $k -Value $numbers[$k] -PropertyType DWord -Force | Out-Null }
+}
+
 function Install-ForUser([string]$Mode) {
     if (-not (Test-Path $exe)) { throw "bin\Choppy.exe is missing." }
     $isNew = -not (Test-Path 'HKCU:\Software\Choppy')
@@ -147,6 +169,11 @@ function Install-ForUser([string]$Mode) {
     if (Test-Path $Installed) { try { Start-Process $Installed -ArgumentList '--quit' -Wait } catch { }; Wait-Gone }
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     Copy-Patiently $exe $Installed
+    # the removal from Windows' list of apps runs this script, kept beside the exe
+    $kept = Join-Path $InstallDir 'build.ps1'
+    $self = Join-Path $root 'build.ps1'
+    if ($self -ne $kept) { Copy-Patiently $self $kept }
+    Set-AppsEntry
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
     $s.TargetPath = $Installed
     $s.WorkingDirectory = $InstallDir
@@ -170,10 +197,13 @@ function Install-ForUser([string]$Mode) {
 }
 
 function Remove-ForUser {
+    # not "in" the folder about to go (Settings > Apps may start the removal there)
+    Set-Location $env:TEMP; [Environment]::CurrentDirectory = $env:TEMP
     if (Test-Path $Installed) { try { Start-Process $Installed -ArgumentList '--uninstall' -Wait } catch { }; Wait-Gone }
     Remove-Item $Shortcut -Force -ErrorAction SilentlyContinue
     if (Test-Path $InstallDir) { Remove-Item $InstallDir -Recurse -Force }
     Remove-Item 'HKCU:\Software\Choppy' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $AppsEntry -Recurse -Force -ErrorAction SilentlyContinue
     Say "  [Removed] Choppy, its right-click entry and settings (logs stay in %LOCALAPPDATA%\Choppy)" Green
 }
 
