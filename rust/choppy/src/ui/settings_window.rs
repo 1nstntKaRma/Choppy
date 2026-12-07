@@ -43,6 +43,7 @@ const UPD_AFTER_VALUE: u32 = 25;
 const UPD_EVERY_VALUE: u32 = 26;
 const UPD_LABEL: u32 = 27;
 const HISTORY: u32 = 28;
+const UPD_NOW: u32 = 29;
 
 /// The update label's glow: a frame about every 50 ms (~20 a second: the glow is slow and soft, and each frame
 /// draws the whole window).
@@ -471,6 +472,24 @@ impl Content for SettingsContent {
         // check for updates (the administrator copy never looks)
         if !crate::app::elevated() {
             let (on, w) = (self.update_check, self.update_when);
+            // Check now, whatever the plan below says; what it found beside it
+            let asked = crate::update::asked_text();
+            let checking = asked.as_ref().is_some_and(|(t, _)| t == "Checking...");
+            let mut now = grid(&[Len::Auto, Len::Star(1.0)], &[]).m(0.0, 8.0, 0.0, 0.0).child(
+                button(ui, UPD_NOW, &BTN, Th::hv(12.0, 0.0), !checking, |fg| {
+                    hstack().vcenter().child(text("\u{E72C}", icons(12.0), fg).vcenter().m(0.0, 1.0, 8.0, 0.0)).child(text("Check now", sf(13.5, SEMI), fg).vcenter())
+                })
+                .h(30.0)
+                .tip("Asks GitHub now whether a newer Choppy is out - whether or not the checks above are on"),
+            );
+            if let Some((t, tone)) = &asked {
+                let fg = match tone {
+                    crate::update::AskedTone::Plain => DIM,
+                    crate::update::AskedTone::Update => UPDATE_TEXT,
+                    crate::update::AskedTone::Failed => WARN,
+                };
+                now.push(text(t.clone(), sf(13.5, NORMAL), fg).trimmed().vcenter().m(14.0, 0.0, 0.0, 0.0).tip(t.clone()).col(1));
+            }
             sp.push(Self::row(
                 vstack()
                     .child(
@@ -484,7 +503,8 @@ impl Content for SettingsContent {
                             .child(seg(ui, UPD_START, w == UpdateWhen::Startup, "At startup", "When Choppy starts (with Windows, when Default file manager is on)"))
                             .child(self.seg_box(ui, UPD_AFTER, w == UpdateWhen::After, on, "", (UPD_AFTER_VALUE, &self.after_value), "seconds after startup", "Waits this long after Choppy starts (1 to 3600 seconds)"))
                             .child(self.seg_box(ui, UPD_EVERY, w == UpdateWhen::Every, on, "Every", (UPD_EVERY_VALUE, &self.every_value), "days", "Once in this many days (1 to 365), whenever Choppy runs")),
-                    ),
+                    )
+                    .child(now),
                 Th::new(0.0, 13.0, 0.0, 13.0),
             ));
         }
@@ -654,6 +674,7 @@ impl Content for SettingsContent {
             UPD_AFTER => self.update_choice(UpdateWhen::After),
             UPD_EVERY => self.update_choice(UpdateWhen::Every),
             UPD_LABEL => crate::update::click(true),
+            UPD_NOW => crate::update::check_now(false),
             _ => {}
         }
         h.invalidate();

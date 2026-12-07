@@ -1,5 +1,6 @@
 //! The tray icon's menu (App.cs UpdateTrayMenu + DarkMenuRenderer): "Update to vX" with a green dot when an update is
-//! out (2.02), Show Choppy, Settings, Default file manager (checked when on), Quit Choppy, drawn like the C#'s dark WinForms ContextMenuStrip (#23282F, the selected item
+//! out (2.02), Show Choppy, Settings, Check for updates (2.53, until one is found), Default file manager (checked when
+//! on), Quit Choppy, drawn like the C#'s dark WinForms ContextMenuStrip (#23282F, the selected item
 //! #2F353D, separators and border #3A4048, text #E6E9EE, the check on #0E72E6) in the menu font (Segoe UI 9 pt).
 
 use std::cell::RefCell;
@@ -17,6 +18,7 @@ const SETTINGS: u32 = 2;
 const TAKEOVER: u32 = 3;
 const QUIT: u32 = 4;
 const UPDATE: u32 = 5;
+const CHECK: u32 = 6;
 
 const BG: u32 = 0xFF23282F;
 const HI: u32 = 0xFF2F353D;
@@ -82,7 +84,14 @@ impl Content for TrayMenu {
         }
         let list = list
             .child(Self::item(ui, SHOW, "Show Choppy", None))
-            .child(Self::item(ui, SETTINGS, "Settings", None))
+            .child(Self::item(ui, SETTINGS, "Settings", None));
+        // nothing found yet: ask now (the answer shows over the tray icon); the administrator copy never looks
+        let list = if self.update.is_none() && !crate::app::elevated() {
+            list.child(Self::item(ui, CHECK, "Check for updates", None).tip("Asks GitHub now whether a newer Choppy is out"))
+        } else {
+            list
+        };
+        let list = list
             .child(Self::sep())
             .child(Self::item(ui, TAKEOVER, "Default file manager", Some(self.takeover)).tip("On: Ctrl+V of files in Explorer uses Choppy. Off: only the right-click \"Paste with Choppy\"."))
             .child(Self::sep())
@@ -101,6 +110,7 @@ impl Content for TrayMenu {
             }),
             QUIT => Box::new(crate::app::quit_from_tray),
             UPDATE => Box::new(|| crate::update::click(false)),
+            CHECK => Box::new(|| crate::update::check_now(true)),
             _ => return,
         };
         win::post_local(job);

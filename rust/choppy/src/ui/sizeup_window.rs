@@ -141,7 +141,28 @@ pub struct DriveCard {
     title: String,
     total: u64,
     free: u64,
+    /// a drive inside this PC (Whole PC scans these)
     fixed: bool,
+    group: DriveGroup,
+}
+
+/// What a drive is: a disk of this PC's (inside it or on USB), a share on the network, or a drive a cloud storage
+/// app makes (no disk behind it).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum DriveGroup {
+    Local,
+    Network,
+    Cloud,
+}
+
+impl DriveGroup {
+    fn glyph(self) -> &'static str {
+        match self {
+            DriveGroup::Local => "\u{EDA2}",
+            DriveGroup::Network => "\u{E8CE}",
+            DriveGroup::Cloud => "\u{E753}",
+        }
+    }
 }
 
 /// A folder of the user's the places pane offers (Desktop, Documents...): its name, path, glyph and the glyph's color.
@@ -960,25 +981,26 @@ impl SizeupContent {
                 .hand()
                 .child(g)
         };
-        let mut drives = wrap();
+        // the drives in their groups: this PC's disks, the network's, the cloud's (each card keeps its place in the list)
+        let mut groups = [(DriveGroup::Local, "DRIVES", wrap(), 0), (DriveGroup::Network, "NETWORK DRIVES", wrap(), 0), (DriveGroup::Cloud, "CLOUD DRIVES", wrap(), 0)];
         let mut fixed_used = 0u64;
         let mut fixed_names = Vec::new();
-        match &self.drives {
-            None => drives.push(text("Looking at the drives...", sf(14.0, NORMAL), FAINT).m(0.0, 0.0, 0.0, 14.0)),
-            Some(list) => {
-                for (i, d) in list.iter().enumerate() {
-                    let used = d.total.saturating_sub(d.free);
-                    if d.fixed {
-                        fixed_used += used;
-                        fixed_names.push(d.root.to_string_lossy().trim_end_matches('\\').to_string());
-                    }
-                    let f = if d.total > 0 { used as f64 / d.total as f64 } else { 0.0 };
-                    let sub = if d.total > 0 {
-                        format!("{} used of {}  ·  {} free", format::size(used as i64), format::size(d.total as i64), format::size(d.free as i64))
-                    } else {
-                        "Not ready".into()
-                    };
-                    drives.push(card(DRIVE + i as u32, "\u{EDA2}", d.title.clone(), sub, Some(f)));
+        if let Some(list) = &self.drives {
+            for (i, d) in list.iter().enumerate() {
+                let used = d.total.saturating_sub(d.free);
+                if d.fixed {
+                    fixed_used += used;
+                    fixed_names.push(d.root.to_string_lossy().trim_end_matches('\\').to_string());
+                }
+                let f = if d.total > 0 { used as f64 / d.total as f64 } else { 0.0 };
+                let sub = if d.total > 0 {
+                    format!("{} used of {}  ·  {} free", format::size(used as i64), format::size(d.total as i64), format::size(d.free as i64))
+                } else {
+                    "Not ready".into()
+                };
+                if let Some(g) = groups.iter_mut().find(|g| g.0 == d.group) {
+                    g.2.push(card(DRIVE + i as u32, d.group.glyph(), d.title.clone(), sub, Some(f)));
+                    g.3 += 1;
                 }
             }
         }
@@ -987,22 +1009,49 @@ impl SizeupContent {
             1 => format!("{}  ·  {} used", fixed_names[0], format::size(fixed_used as i64)),
             n => format!("{} and {} together  ·  {} used", fixed_names[..n - 1].join(", "), fixed_names[n - 1], format::size(fixed_used as i64)),
         };
-        let more = wrap()
-            .child(card(WHOLE, "\u{E977}", "Whole PC".into(), whole_sub, None))
-            .child(card(PICK, "\u{ED25}", "Choose a folder...".into(), "Any folder, on any drive or the network".into(), None));
-        let page = vstack()
-            .m(32.0, 10.0, 22.0, 20.0)
-            .child(text("DRIVES", T_CAP, LABEL).m(0.0, 0.0, 0.0, 10.0))
-            .child(drives)
-            .child(text("MORE", T_CAP, LABEL).m(0.0, 10.0, 0.0, 10.0))
-            .child(more);
+        // the whole PC first, above its drives; room below for the Choose a folder button in the corner
+        let mut page = vstack().m(32.0, 10.0, 22.0, 120.0).child(wrap().child(card(WHOLE, "\u{E977}", "Whole PC".into(), whole_sub, None)));
+        if self.drives.is_none() {
+            page.push(text("DRIVES", T_CAP, LABEL).m(0.0, 10.0, 0.0, 10.0));
+            page.push(text("Looking at the drives...", sf(14.0, NORMAL), FAINT).m(0.0, 0.0, 0.0, 14.0));
+        }
+        for (_, head, cards, n) in groups {
+            if n > 0 {
+                page.push(text(head, T_CAP, LABEL).m(0.0, 10.0, 0.0, 10.0));
+                page.push(cards);
+            }
+        }
+        // Choose a folder: a square with a magnifying glass in the page's bottom right corner, apart from the drives
+        let pick_hot = ui.is_hot(PICK);
+        let pick_down = ui.is_pressed(PICK);
+        let pick = vstack()
+            .right()
+            .bottom()
+            .m(0.0, 0.0, 30.0, 22.0)
+            .child(
+                border(
+                    Some(Fill::Solid(if pick_down { 0xFF0B62C6 } else if pick_hot { ACCENT_HOVER } else { ACCENT })),
+                    Some(if pick_hot { 0xFF5CB8FF } else { 0xFF2A86EE }),
+                    1.0,
+                    16.0,
+                    Th::default(),
+                )
+                .size(68.0, 68.0)
+                .center()
+                .id(PICK)
+                .hand()
+                .tip("Choose a folder to scan - any folder, on any drive or the network")
+                .child(text("\u{E721}", icons(27.0), WHITE).center()),
+            )
+            .child(text("Choose folder", sf(12.5, if pick_hot { SEMI } else { NORMAL }), if pick_hot { TEXT } else { DIM }).center().m(0.0, 8.0, 0.0, 0.0));
         // the heading in the title bar, beside the window's buttons: no row of its own
         let band = grid(&[Len::Star(1.0), Len::Auto], &[])
             .child(text("Select folder / drive to scan", display(21.0, SEMI), TEXT).trimmed().vcenter().m(32.0, 2.0, 12.0, 0.0))
             .child(self.caption_buttons(ui).col(1));
         let right = grid(&[], &[Len::Px(CAPTION), Len::Star(1.0)])
             .child(band)
-            .child(scroll(self.page_top, page).bar(PAGE_BAR, ui.hot == PAGE_BAR || ui.pressed == PAGE_BAR).named("Page").row(1));
+            .child(scroll(self.page_top, page).bar(PAGE_BAR, ui.hot == PAGE_BAR || ui.pressed == PAGE_BAR).named("Page").row(1))
+            .child(pick.row(1));
         grid(&[Len::Px(self.places_width()), Len::Px(SPLIT), Len::Star(1.0)], &[])
             .child(self.places_pane(ui))
             .child(divider(ui, SPLIT_PLACES, true).col(1))
@@ -1053,7 +1102,10 @@ impl SizeupContent {
         };
         let icon = match p.kind {
             PlaceKind::Pc => text("\u{E977}", icons(15.0), 0xFFAEB6C2),
-            PlaceKind::Drive => text("\u{EDA2}", icons(15.0), 0xFFAEB6C2),
+            PlaceKind::Drive => {
+                let g = self.drives.iter().flatten().find(|d| d.root == p.path).map_or(DriveGroup::Local, |d| d.group);
+                text(g.glyph(), icons(15.0), 0xFFAEB6C2)
+            }
             PlaceKind::Known(k) => match self.known.get(k) {
                 Some(k) => text(k.glyph, icons(15.0), k.color),
                 None => folder_icon(),
@@ -2866,12 +2918,29 @@ fn drives_now() -> Vec<DriveCard> {
         } else {
             label
         };
-        // "Whole PC" = the fixed drives that are volumes of this PC (not a cloud drive that only looks like one)
-        let fixed = kind == 3 && crate::sys::get_volume_name_for_mount_point(&root).is_some();
-        out.push(DriveCard { root, title: format!("{label} ({letter}:)"), total: total as u64 * cluster, free: free as u64 * cluster, fixed });
+        // a disk of this PC's has a disk number; a drive a cloud storage app makes (Google Drive's G:) only looks like one
+        let group = match kind {
+            4 => DriveGroup::Network,
+            6 => DriveGroup::Local,
+            _ if has_disk(&root) => DriveGroup::Local,
+            _ => DriveGroup::Cloud,
+        };
+        // "Whole PC" = the fixed drives that are disks of this PC
+        let fixed = kind == 3 && group == DriveGroup::Local;
+        out.push(DriveCard { root, title: format!("{label} ({letter}:)"), total: total as u64 * cluster, free: free as u64 * cluster, fixed, group });
     }
-    out.sort_by_key(|d| (!d.fixed, d.root.to_string_lossy()));
+    out.sort_by_key(|d| (d.group, !d.fixed, d.root.to_string_lossy()));
     out
+}
+
+/// A drive with a disk under it (inside this PC, on USB, or a disk made of a file): Windows gives it a disk number.
+fn has_disk(root: &WString) -> bool {
+    use crate::engine::volume_probe::{StorageDeviceNumber, disk_number};
+    let dev = WString::from(format!(r"\\.\{}", root.to_string_lossy().trim_end_matches('\\')).as_str());
+    let Ok(h) = crate::sys::create_file(&dev, 0, crate::sys::FILE_SHARE_READ | crate::sys::FILE_SHARE_WRITE, crate::sys::OPEN_EXISTING, 0) else {
+        return false;
+    };
+    StorageDeviceNumber::query(&h).map(disk_number).is_some_and(|n| n >= 0)
 }
 
 impl Content for SizeupContent {

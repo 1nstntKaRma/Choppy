@@ -48,7 +48,33 @@ struct State {
     just_updated: Option<(String, Instant)>,
     /// test mode: what a click would have started
     test_launch: Option<String>,
+    /// the last Check now (the settings' button, the tray menu's item): what it found, and when
+    asked: Option<(Asked, Instant)>,
+    /// it came from the tray menu: the answer shows over the tray icon
+    asked_tray: bool,
+    /// a Check now got its answer in this run: an update it found shows even with Check for updates off
+    asked_ok: bool,
 }
+
+/// What a Check now found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Checking,
+    /// the latest release, as GitHub named it
+    Found(String),
+    Failed(String),
+}
+
+/// How the settings show a Check now's answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AskedTone {
+    Plain,
+    Update,
+    Failed,
+}
+
+/// A Check now's answer stays in the settings this long.
+const ASKED_SHOWN: Duration = Duration::from_secs(60);
 
 thread_local! {
     static STATE: RefCell<State> = const {
@@ -63,6 +89,9 @@ thread_local! {
             from_settings: false,
             just_updated: None,
             test_launch: None,
+            asked: None,
+            asked_tray: false,
+            asked_ok: false,
         })
     };
 }
@@ -103,8 +132,9 @@ pub fn available() -> Option<String> {
     if crate::app::elevated() {
         return None;
     }
+    let asked = st(|s| s.asked_ok);
     let s = Settings::current();
-    if !s.update_check {
+    if !s.update_check && !asked {
         return None;
     }
     s.update_latest.clone().filter(|t| valid_tag(t) && newer(t, env!("CHOPPY_VERSION")))
@@ -197,7 +227,9 @@ fn tick() {
         None => d,
     });
     match due {
-        Some(d) if d.is_zero() => look(),
+        Some(d) if d.is_zero() => {
+            look();
+        }
         Some(d) => {
             let ms = d.min(Duration::from_secs(3600)).as_millis() as u32 + 500;
             let id = win::timer(ms, true, std::rc::Rc::new(tick));
@@ -207,11 +239,44 @@ fn tick() {
     }
 }
 
+/// Check now (the settings' button, the tray menu's item): asks GitHub at once, whatever the settings plan, and says
+/// what it found - in the settings, or over the tray icon. An update it finds shows as one the plan found would.
+pub fn check_now(from_tray: bool) {
+    if crate::app::elevated() || phase() == Phase::Updating {
+        return;
+    }
+    st(|s| {
+        s.asked = Some((Asked::Checking, Instant::now()));
+        s.asked_tray = from_tray;
+    });
+    refresh_ui();
+    // a look that runs already answers this one too
+    if !st(|s| s.checking) && !look() {
+        looked(Err("a test Choppy doesn't go online".into()));
+    }
+}
+
+/// What the last Check now says in the settings, for a minute after its answer (None: nothing).
+pub fn asked_text() -> Option<(String, AskedTone)> {
+    let (a, at) = st(|s| s.asked.clone())?;
+    if a != Asked::Checking && at.elapsed() > ASKED_SHOWN {
+        return None;
+    }
+    let now = env!("CHOPPY_VERSION");
+    Some(match a {
+        Asked::Checking => ("Checking...".into(), AskedTone::Plain),
+        Asked::Found(t) if newer(&t, now) => (format!("{t} is out"), AskedTone::Update),
+        Asked::Found(_) => (format!("v{now} is the latest"), AskedTone::Plain),
+        Asked::Failed(e) => (format!("Couldn't check: {}", e.trim()), AskedTone::Failed),
+    })
+}
+
 /// Asks GitHub which release is the latest (on a thread of its own; the answer comes back to the UI thread).
-fn look() {
+/// False: not asked (test mode never goes online).
+fn look() -> bool {
     let fake = std::env::var("CHOPPY_FAKE_UPDATE").ok().filter(|v| !v.is_empty());
     if app_paths::test_mode() && fake.is_none() {
-        return;
+        return false;
     }
     st(|s| s.checking = true);
     let spawned = std::thread::Builder::new().name("update check".into()).spawn(move || {
@@ -224,11 +289,36 @@ fn look() {
     });
     if spawned.is_err() {
         st(|s| s.checking = false);
+        return false;
     }
+    true
 }
 
 fn looked(r: Result<String, String>) {
     st(|s| s.checking = false);
+    // a Check now waits for this answer
+    if st(|s| matches!(s.asked, Some((Asked::Checking, _)))) {
+        let a = match &r {
+            Ok(tag) if valid_tag(tag) => Asked::Found(tag.clone()),
+            Ok(tag) => Asked::Failed(format!("GitHub named the latest release \"{tag}\"")),
+            Err(e) => Asked::Failed(e.clone()),
+        };
+        let tray = st(|s| {
+            s.asked_ok |= matches!(a, Asked::Found(_));
+            s.asked = Some((a.clone(), Instant::now()));
+            s.asked_tray
+        });
+        if tray {
+            let now = env!("CHOPPY_VERSION");
+            let note = match &a {
+                Asked::Found(t) if newer(t, now) => format!("Choppy {t} is out. \"Update to {t}\" is at the top of this menu."),
+                Asked::Found(_) => format!("Choppy v{now} is the latest version."),
+                Asked::Failed(e) => format!("Couldn't check for updates: {}", e.trim()),
+                Asked::Checking => String::new(),
+            };
+            crate::app::tray_balloon(&note.chars().take(250).collect::<String>());
+        }
+    }
     match r {
         Ok(tag) if valid_tag(&tag) => {
             st(|s| {
@@ -392,6 +482,7 @@ pub fn for_test(arg: &str) -> String {
             looked(Ok(rest.trim().to_string()));
         }
         "click" => click(rest.trim() == "settings"),
+        "check" => check_now(rest.trim() == "tray"),
         "done" => copies_done(),
         "updated" => {
             let (t, w) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -406,8 +497,9 @@ pub fn for_test(arg: &str) -> String {
     drop(s);
     let (avail, lab) = (available(), label());
     let (phase, launched, error, timer) = st(|x| (x.phase, x.test_launch.clone(), x.last_error.clone(), x.timer != 0));
+    let asked = asked_text().map(|(t, k)| format!("{t} ({k:?})")).unwrap_or_else(|| "-".into());
     format!(
-        "check {} {when} {secs}s {days}d | latest {} | available {} | phase {phase:?} | label {} | launched {} | planned {timer} | error {}",
+        "check {} {when} {secs}s {days}d | latest {} | available {} | phase {phase:?} | label {} | launched {} | planned {timer} | error {} | asked {asked}",
         if on { "on" } else { "off" },
         latest.unwrap_or_else(|| "-".into()),
         avail.unwrap_or_else(|| "-".into()),
