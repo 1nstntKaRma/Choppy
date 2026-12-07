@@ -25,6 +25,7 @@ use crate::sys::dirlist::{self, DirHandle, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIB
 use crate::wstr::WString;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
 /// The listing buffer of each thread.
 const LIST_BUF: usize = 256 * 1024;
 
@@ -90,6 +91,8 @@ struct Place {
     ask: bool,
     asked: AtomicBool,
     closed_progress: Arc<Progress>,
+    /// its folders another program keeps to itself (the listing failed with a sharing violation)
+    held: Mutex<Vec<u32>>,
 }
 
 pub struct Scan {
@@ -171,6 +174,7 @@ impl Scan {
                 ask: table::closed_listable(r),
                 asked: AtomicBool::new(false),
                 closed_progress: Arc::new(Progress::default()),
+                held: Mutex::new(Vec::new()),
             });
         }
         let scan = Arc::new(Scan {
@@ -403,6 +407,30 @@ impl Scan {
         self.places.iter().filter(|p| p.winner.load(SeqCst) != TABLE).map(|p| p.unread.load(Relaxed)).sum()
     }
 
+    /// Folders another program keeps to itself (in places not read from their table), still not read.
+    pub fn held(&self) -> Vec<u32> {
+        self.places.iter().filter(|p| p.winner.load(SeqCst) != TABLE).flat_map(|p| lock(&p.held).clone()).collect()
+    }
+
+    /// A held folder listed again: it goes in place of the empty one. Whether it could be read this time.
+    pub fn held_read(&self, dir: u32, sub: &Tree) -> bool {
+        let ok = sub.dirs[0].flags & (tree::DENIED | tree::FAILED) == 0;
+        let mut t = lock(&self.tree);
+        for p in self.places.iter().filter(|p| p.winner.load(SeqCst) != TABLE) {
+            let mut held = lock(&p.held);
+            let Some(k) = held.iter().position(|&d| d == dir) else { continue };
+            let still = sub.dirs.iter().filter(|d| d.flags & (tree::DENIED | tree::FAILED) != 0).count() as u64;
+            t.graft(dir, sub);
+            p.unread.fetch_add(still, SeqCst);
+            p.unread.fetch_sub(1, SeqCst);
+            if ok {
+                held.remove(k);
+            }
+            return ok;
+        }
+        false
+    }
+
     /// How many places were read from their drive's table.
     pub fn table_places(&self) -> usize {
         self.places.iter().filter(|p| p.winner.load(SeqCst) == TABLE).count()
@@ -606,6 +634,9 @@ impl Scan {
             }
             if r == Err(ERROR_ACCESS_DENIED) {
                 lock(&place.closed).push(task.dir);
+            }
+            if r == Err(ERROR_SHARING_VIOLATION) {
+                lock(&place.held).push(task.dir);
             }
 
         }

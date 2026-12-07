@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -45,6 +45,7 @@ const SIDE_BAR: u32 = 14;
 const WHOLE: u32 = 15;
 const PICK: u32 = 16;
 const STOP_DELETE: u32 = 17;
+const HELD: u32 = 18;
 const COL_NAME: u32 = 20;
 const COL_SIZE: u32 = 21;
 const COL_FILES: u32 = 22;
@@ -154,6 +155,76 @@ pub struct SizeupContent {
     deleting: Option<Deleting>,
     /// what the last delete did, shown in the header until the next scan
     note: Option<String>,
+    /// folders another program keeps to itself: who keeps them, and closing them to read the folders
+    held: Option<Held>,
+    /// programs (lower case .exe names) the user chose not to close: not asked about again while the window is open
+    held_skip: HashSet<String>,
+}
+
+/// A program keeping folders to itself.
+#[derive(Clone)]
+struct Holder {
+    exe: String,
+    pids: Vec<u32>,
+    dirs: Vec<u32>,
+}
+
+/// The programs keeping the folders of a scan to themselves (looked for on a thread once it ends).
+struct Held {
+    scan: Arc<Scan>,
+    /// filled by the thread looking
+    found: Arc<Mutex<Option<Vec<Holder>>>>,
+    /// what it found (None while it looks)
+    holders: Option<Vec<Holder>>,
+    /// asked already when the scan ended (or the user chose)
+    asked: bool,
+    /// closing them and reading the folders: the programs that wouldn't close, each folder read again
+    run: Option<Arc<Mutex<Option<HeldDone>>>>,
+    reading: usize,
+}
+
+struct HeldDone {
+    not_closed: Vec<String>,
+    read: Vec<(u32, Tree)>,
+}
+
+/// "MEGAsync.exe" -> "MEGAsync"
+fn program_name(exe: &str) -> &str {
+    if exe.len() > 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") { &exe[..exe.len() - 4] } else { exe }
+}
+
+fn folders(n: usize) -> String {
+    if n == 1 { "1 folder".into() } else { format!("{} folders", format::count(n as i64)) }
+}
+
+/// Who keeps these folders open (programs of Windows' own left out), grouped by program.
+fn find_holders(dirs: Vec<(u32, String)>) -> Vec<Holder> {
+    use crate::sys::force as sf;
+    let names: std::collections::HashMap<u32, String> = sf::processes().into_iter().collect();
+    let mut out: Vec<Holder> = Vec::new();
+    for (d, path) in dirs {
+        for pid in sf::pids_using_path(&path) {
+            let Some(exe) = names.get(&pid) else { continue };
+            if sf::critical(exe) {
+                continue;
+            }
+            let at = match out.iter().position(|x| x.exe.eq_ignore_ascii_case(exe)) {
+                Some(i) => i,
+                None => {
+                    out.push(Holder { exe: exe.clone(), pids: Vec::new(), dirs: Vec::new() });
+                    out.len() - 1
+                }
+            };
+            let x = &mut out[at];
+            if !x.pids.contains(&pid) {
+                x.pids.push(pid);
+            }
+            if !x.dirs.contains(&d) {
+                x.dirs.push(d);
+            }
+        }
+    }
+    out
 }
 
 struct Deleting {
@@ -198,6 +269,8 @@ impl SizeupContent {
             anim: 0.0,
             deleting: None,
             note: None,
+            held: None,
+            held_skip: HashSet::new(),
         }
     }
 
@@ -226,6 +299,7 @@ impl SizeupContent {
         self.rows_key = None;
         self.seg_hot = None;
         self.note = None;
+        self.held = None;
         self.ver += 1;
         self.tick += 1;
         h.win.set_timer(T_TICK, 100);
@@ -522,15 +596,28 @@ impl SizeupContent {
             .child(Self::tab(ui, SIZE_TAB, !self.on_disk, "Size", "The files' sizes"))
             .child(Self::tab(ui, DISK_TAB, self.on_disk, "On disk", "The room the files take on the disk (compressed files take less, files kept only online take none)"));
         status.push(border(Some(Fill::Solid(0xFF1E2228)), Some(0xFF333A43), 1.0, 8.0, Th::all(3.0)).child(tabs).vcenter().m(0.0, 0.0, 18.0, 0.0));
-        if unread > 0 && !running {
-            status.push(
-                hstack()
-                    .vcenter()
-                    .m(0.0, 0.0, 16.0, 0.0)
-                    .child(text(G_WARNING, icons(13.0), WARN).vcenter().m(0.0, 1.0, 6.0, 0.0))
-                    .child(text(format!("{} {} not read", format::count(unread as i64), if unread == 1 { "folder" } else { "folders" }), sf(13.0, NORMAL), WARN).vcenter())
-                    .tip("Windows didn't let Choppy open these folders (some system folders, or folders another program keeps to itself), so what is in them isn't counted."),
-            );
+        let held_reading = self.held.as_ref().filter(|x| x.run.is_some()).map(|x| x.reading);
+        if let Some(n) = held_reading {
+            status.push(text(format!("Reading {}...", folders(n)), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 16.0, 0.0));
+        } else if unread > 0 && !running {
+            let holders = self.held_holders(s);
+            let mut tip = "Windows didn't let Choppy open these folders (some system folders, or folders another program keeps to itself), so what is in them isn't counted.".to_string();
+            if !holders.is_empty() {
+                let who: Vec<String> = holders.iter().map(|x| format!("{} keeps {} to itself", program_name(&x.exe), folders(x.dirs.len()))).collect();
+                tip += &format!(" {}. Click to choose whether to close {} and read them.", who.join(", "), if holders.len() == 1 { "it" } else { "them" });
+            }
+            let hot = !holders.is_empty() && ui.is_hot(HELD);
+            let fg = if hot { TEXT } else { WARN };
+            let mut el = hstack()
+                .vcenter()
+                .m(0.0, 0.0, 16.0, 0.0)
+                .child(text(G_WARNING, icons(13.0), fg).vcenter().m(0.0, 1.0, 6.0, 0.0))
+                .child(text(format!("{} {} not read", format::count(unread as i64), if unread == 1 { "folder" } else { "folders" }), sf(13.0, NORMAL), fg).vcenter())
+                .tip(tip);
+            if !holders.is_empty() {
+                el = el.id(HELD).hand();
+            }
+            status.push(el);
         }
         if let Some(d) = &self.deleting {
             let p = &d.run.progress;
@@ -1186,6 +1273,167 @@ impl SizeupContent {
         h.invalidate();
     }
 
+    // ================= folders another program keeps to itself =================
+
+    /// The programs found keeping folders of this scan to themselves (none while they are looked for).
+    fn held_holders(&self, s: &Arc<Scan>) -> Vec<Holder> {
+        self.held.as_ref().filter(|x| Arc::ptr_eq(&x.scan, s) && x.run.is_none()).and_then(|x| x.holders.clone()).unwrap_or_default()
+    }
+
+    /// Looks (on a thread) for who keeps the scan's held folders.
+    fn look_for_holders(&mut self, s: &Arc<Scan>, asked: bool) {
+        let dirs = s.held();
+        let paths: Vec<(u32, String)> = {
+            let t = lock(&s.tree);
+            dirs.iter().map(|&d| (d, t.path(d).to_string_lossy())).collect()
+        };
+        let found = Arc::new(Mutex::new(None));
+        let f = found.clone();
+        std::thread::spawn(move || {
+            let r = find_holders(paths);
+            *lock(&f) = Some(r);
+        });
+        self.held = Some(Held { scan: s.clone(), found, holders: None, asked, run: None, reading: 0 });
+    }
+
+    /// At each tick: once a scan ends, who keeps its held folders; their answer; closing them and reading the folders.
+    fn held_tick(&mut self, h: &mut Host) {
+        let Some(s) = self.scan.clone() else { return };
+        if !s.done() || s.canceled() {
+            return;
+        }
+        if self.held.as_ref().is_none_or(|x| !Arc::ptr_eq(&x.scan, &s)) {
+            if s.held().is_empty() {
+                return;
+            }
+            self.look_for_holders(&s, false);
+        }
+        let Some(x) = self.held.as_mut() else { return };
+        let found = if x.holders.is_none() { lock(&x.found).take() } else { None };
+        if let Some(found) = found {
+            x.holders = Some(found);
+            if !x.asked {
+                x.asked = true;
+                self.ask_held(h, true);
+            }
+            h.invalidate();
+        }
+        let done = self.held.as_ref().and_then(|x| x.run.as_ref()).and_then(|r| lock(r).take());
+        if let Some(d) = done {
+            self.held_done(h, &s, d);
+        }
+    }
+
+    /// Asks whether to close the programs keeping folders to themselves (`auto`: the scan just ended, so programs
+    /// the user skipped aren't asked about again).
+    fn ask_held(&mut self, h: &mut Host, auto: bool) {
+        let Some(s) = self.scan.clone() else { return };
+        let holders: Vec<Holder> = self.held_holders(&s).into_iter().filter(|x| !auto || !self.held_skip.contains(&x.exe.to_lowercase())).collect();
+        if holders.is_empty() || self.deleting.is_some() {
+            return;
+        }
+        let names: Vec<&str> = holders.iter().map(|x| program_name(&x.exe)).collect();
+        let (title, text, yes) = if holders.len() == 1 {
+            let n = names[0];
+            (
+                format!("{n} keeps some folders to itself"),
+                format!("{n} keeps {} to itself, so what is in them isn't counted.\n\nClose {n} to read them? Anything unsaved in it is lost.", folders(holders[0].dirs.len())),
+                format!("Close {n} and read"),
+            )
+        } else {
+            let who: Vec<String> = holders.iter().map(|x| format!("    {}  -  {}", program_name(&x.exe), folders(x.dirs.len()))).collect();
+            (
+                "Some programs keep folders to themselves".to_string(),
+                format!(
+                    "These programs keep folders to themselves, so what is in them isn't counted:\n{}\n\nClose them to read the folders? Anything unsaved in them is lost.",
+                    who.join("\n")
+                ),
+                "Close them and read".to_string(),
+            )
+        };
+        dialogs::ask(Some(h.win), &title, &text, &yes, "Skip", move |ok| {
+            crate::app::with_sizeup(move |c, h| {
+                if ok {
+                    c.close_held(h, holders);
+                } else {
+                    c.held_skip.extend(holders.iter().map(|x| x.exe.to_lowercase()));
+                }
+            })
+        });
+    }
+
+    /// Closes these programs (only their processes found keeping the folders) and reads the folders again, on a thread.
+    fn close_held(&mut self, h: &mut Host, holders: Vec<Holder>) {
+        let Some(s) = self.scan.clone() else { return };
+        let Some(x) = self.held.as_mut().filter(|x| Arc::ptr_eq(&x.scan, &s) && x.run.is_none()) else { return };
+        let mut dirs: Vec<u32> = holders.iter().flat_map(|x| x.dirs.iter().copied()).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        let paths: Vec<(u32, String)> = {
+            let t = lock(&s.tree);
+            dirs.iter().map(|&d| (d, t.path(d).to_string_lossy())).collect()
+        };
+        let out = Arc::new(Mutex::new(None));
+        let o = out.clone();
+        std::thread::spawn(move || {
+            let mut not_closed = Vec::new();
+            for x in &holders {
+                let mut all = true;
+                for &pid in &x.pids {
+                    // gone already counts as closed
+                    if !crate::sys::force::kill(pid) && crate::sys::force::image_path(pid).is_some() {
+                        all = false;
+                    }
+                }
+                if !all {
+                    not_closed.push(program_name(&x.exe).to_string());
+                }
+            }
+            let read = paths.into_iter().map(|(d, p)| (d, delete::rescan(&p))).collect();
+            *lock(&o) = Some(HeldDone { not_closed, read });
+        });
+        x.reading = dirs.len();
+        x.run = Some(out);
+        h.win.set_timer(T_TICK, 100);
+        h.invalidate();
+    }
+
+    /// The programs were closed and the folders read again: they go in the tree; what didn't work is told.
+    fn held_done(&mut self, h: &mut Host, s: &Arc<Scan>, d: HeldDone) {
+        let mut read = 0usize;
+        let mut failed = 0usize;
+        for (dir, sub) in &d.read {
+            if s.held_read(*dir, sub) {
+                read += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        self.ver += 1;
+        self.tick += 1;
+        self.sum_key = None;
+        self.segs_key = None;
+        self.rows_key = None;
+        self.note = (read > 0).then(|| format!("{} read", folders(read)));
+        // who keeps what is still held (no asking)
+        self.look_for_holders(s, true);
+        let mut lines = Vec::new();
+        for n in &d.not_closed {
+            lines.push(format!("{n} didn't close."));
+        }
+        if failed > 0 {
+            lines.push(format!(
+                "{} still couldn't be read{}.",
+                folders(failed),
+                if d.not_closed.is_empty() { " - another program may have opened them again" } else { "" }
+            ));
+        }
+        if !lines.is_empty() {
+            dialogs::show(Some(h.win), "Not every folder could be read", &lines.join("\n"), "OK", None, |_| {});
+        }
+        h.invalidate();
+    }
+
     /// The ring piece at a point of the window (None: not on a piece; Some(None): the middle).
     fn ring_at(&self, h: &Host, x: f64, y: f64) -> Option<Option<usize>> {
         let r = h.last.as_ref()?.find("Rings")?.rect;
@@ -1261,7 +1509,7 @@ impl SizeupContent {
                 let t = lock(&s.tree);
                 let sel = self.sel.map(|i| String::from_utf16_lossy(view::name_of(&t, i))).unwrap_or_default();
                 format!(
-                    "done={} files={} folders={} bytes={} rows={} sel={} segs={} secs={:.3} table={}",
+                    "done={} files={} folders={} bytes={} rows={} sel={} segs={} secs={:.3} table={} unread={} held={} holders={}",
                     s.done() as i32,
                     t.dirs[0].total.files,
                     t.dirs[0].total.dirs,
@@ -1270,7 +1518,14 @@ impl SizeupContent {
                     sel,
                     self.segs.len(),
                     s.elapsed().as_secs_f64(),
-                    s.table_percent().map(|p| p as i64).unwrap_or(-1)
+                    s.table_percent().map(|p| p as i64).unwrap_or(-1),
+                    s.unread(),
+                    s.held().len(),
+                    match &self.held {
+                        None => "-".to_string(),
+                        Some(x) if x.run.is_some() => "reading".to_string(),
+                        Some(x) => x.holders.as_ref().map(|v| v.iter().map(|x| format!("{}:{}", x.exe, x.dirs.len())).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "looking".into()),
+                    }
                 )
             }
             "rows" => {
@@ -1303,6 +1558,7 @@ impl SizeupContent {
                     "sortsize" => COL_SIZE,
                     "files" => COL_FILES,
                     "modified" => COL_MOD,
+                    "held" => HELD,
                     r if r.starts_with("drive ") => DRIVE + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("row ") => ROW + r[4..].parse::<u32>().unwrap_or(0),
                     _ => return "unknown".into(),
@@ -1479,6 +1735,7 @@ impl Content for SizeupContent {
                 }
             }
             RESCAN => self.rescan(h),
+            HELD => self.ask_held(h, false),
             SIZE_TAB | DISK_TAB => {
                 self.on_disk = id == DISK_TAB;
                 self.ver += 1;
@@ -1768,7 +2025,8 @@ impl Content for SizeupContent {
                 {
                     self.finish(h, d, f);
                 }
-                if self.scan.as_ref().is_none_or(|s| s.done()) && self.deleting.is_none() {
+                self.held_tick(h);
+                if self.scan.as_ref().is_none_or(|s| s.done()) && self.deleting.is_none() && self.held.as_ref().is_none_or(|x| x.holders.is_some() && x.run.is_none()) {
                     h.win.kill_timer(T_TICK);
                 }
                 h.invalidate();

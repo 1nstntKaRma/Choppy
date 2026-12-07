@@ -111,7 +111,7 @@ fn work(way: Way, targets: &[Target], owner: isize, p: &Progress) -> Finished {
 }
 
 /// One folder scanned on its own.
-fn rescan(path: &str) -> Tree {
+pub fn rescan(path: &str) -> Tree {
     let roots = [WString::from(path)];
     let s = Scan::start(&roots, scan::threads_for(&roots[0]));
     s.wait();
