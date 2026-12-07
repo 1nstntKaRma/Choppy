@@ -46,6 +46,7 @@ const WHOLE: u32 = 15;
 const PICK: u32 = 16;
 const STOP_DELETE: u32 = 17;
 const HELD: u32 = 18;
+const ADMIN_READ: u32 = 19;
 const COL_NAME: u32 = 20;
 const COL_SIZE: u32 = 21;
 const COL_FILES: u32 = 22;
@@ -159,6 +160,9 @@ pub struct SizeupContent {
     held: Option<Held>,
     /// programs (lower case .exe names) the user chose not to close: not asked about again while the window is open
     held_skip: HashSet<String>,
+    /// folders closed to the user's account being listed by an administrator Choppy (the user clicked "Read as
+    /// administrator"): the scan, how many, each one's tree (or why not) as it comes
+    admin_run: Option<(Arc<Scan>, Vec<u32>, Arc<Mutex<Vec<(usize, Result<Tree, String>)>>>)>,
 }
 
 /// A program keeping folders to itself.
@@ -271,6 +275,7 @@ impl SizeupContent {
             note: None,
             held: None,
             held_skip: HashSet::new(),
+            admin_run: None,
         }
     }
 
@@ -303,7 +308,7 @@ impl SizeupContent {
         self.ver += 1;
         self.tick += 1;
         h.win.set_timer(T_TICK, 100);
-        h.win.set_title(&format!("{} - Choppy Size up", self.root_text()));
+        h.win.set_title(&format!("{} - Chopping Trees", self.root_text()));
         h.invalidate();
     }
 
@@ -335,6 +340,7 @@ impl SizeupContent {
         self.segs.clear();
         self.sum = None;
         h.win.set_title("Choppy");
+        crate::sizeup::table::warm_up();
         self.look_at_drives(h);
         h.invalidate();
     }
@@ -466,7 +472,7 @@ impl SizeupContent {
     fn title_bar(&self, ui: &UiState) -> El {
         let mut left = hstack().vcenter().m(16.0, 0.0, 0.0, 0.0).child(image(self.icon.clone()).size(20.0, 20.0));
         if self.scan.is_some() {
-            left.push(text("Size up", sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter());
+            left.push(text("Chopping Trees", sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter());
             left.push(text(self.root_text(), sf(14.0, NORMAL), DIM).m(12.0, 0.0, 0.0, 1.0).vcenter());
         } else {
             left.push(text("Choppy", sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter());
@@ -545,9 +551,9 @@ impl SizeupContent {
             .child(card(PICK, "\u{ED25}", "Choose a folder...".into(), "Any folder, on any drive or the network".into(), None));
         let page = vstack()
             .m(36.0, 26.0, 22.0, 20.0)
-            .child(text("What should Choppy size up?", display(24.0, SEMI), TEXT))
+            .child(text("What should Choppy look into?", display(24.0, SEMI), TEXT))
             .child(
-                text("See what fills a drive, a folder or the whole PC. Explorer's right-click menu has it too: Size up with Choppy.", sf(14.0, NORMAL), DIM)
+                text("See what fills a drive, a folder or the whole PC. Explorer's right-click menu has it too: SizeUp Folder and SizeUp Drive.", sf(14.0, NORMAL), DIM)
                     .wrapped()
                     .m(0.0, 6.0, 0.0, 22.0),
             )
@@ -597,7 +603,10 @@ impl SizeupContent {
             .child(Self::tab(ui, DISK_TAB, self.on_disk, "On disk", "The room the files take on the disk (compressed files take less, files kept only online take none)"));
         status.push(border(Some(Fill::Solid(0xFF1E2228)), Some(0xFF333A43), 1.0, 8.0, Th::all(3.0)).child(tabs).vcenter().m(0.0, 0.0, 18.0, 0.0));
         let held_reading = self.held.as_ref().filter(|x| x.run.is_some()).map(|x| x.reading);
-        if let Some(n) = held_reading {
+        let admin_reading = self.admin_run.as_ref().filter(|r| Arc::ptr_eq(&r.0, s)).map(|r| r.1.len());
+        if let Some(n) = admin_reading {
+            status.push(text(format!("Reading {} as administrator...", folders(n)), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 16.0, 0.0));
+        } else if let Some(n) = held_reading {
             status.push(text(format!("Reading {}...", folders(n)), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 16.0, 0.0));
         } else if unread > 0 && !running {
             let holders = self.held_holders(s);
@@ -618,6 +627,17 @@ impl SizeupContent {
                 el = el.id(HELD).hand();
             }
             status.push(el);
+            if self.deleting.is_none() && crate::sizeup::table::admin_on_ask() && !s.closed().is_empty() {
+                let hot = ui.is_hot(ADMIN_READ);
+                status.push(
+                    text("Read as administrator", sf(13.0, NORMAL), if hot { ACCENT_TEXT } else { LINK })
+                        .vcenter()
+                        .id(ADMIN_READ)
+                        .hand()
+                        .m(0.0, 0.0, 16.0, 0.0)
+                        .tip("Lists the folders closed to your account with an administrator's rights. Windows asks for an administrator's OK first."),
+                );
+            }
         }
         if let Some(d) = &self.deleting {
             let p = &d.run.progress;
@@ -637,6 +657,8 @@ impl SizeupContent {
             status.push(button(ui, STOP_DELETE, &BTN_CANCEL, Th::hv(16.0, 0.0), can_stop, |fg| text("Stop", sf(13.5, SEMI), fg)).h(34.0).min_w(70.0).vcenter());
         } else if running {
             let line = match s.table_percent() {
+                // the first part of a table can take a few seconds before anything moves
+                Some(0) => format!("Reading the drive {}...  {took}", if s.roots.len() > 1 { "tables" } else { "table" }),
                 Some(pct) => format!("Scanning...  {pct}%  ·  {took}"),
                 None => format!("Scanning...  {took}"),
             };
@@ -1148,7 +1170,7 @@ impl SizeupContent {
             return;
         };
         if let Some(why) = force::blocked(&path) {
-            dialogs::show(Some(h.win), "Size up won't delete this", &format!("{name} is {why}."), "OK", None, |_| {});
+            dialogs::show(Some(h.win), "Chopping Trees won't delete this", &format!("{name} is {why}."), "OK", None, |_| {});
             return;
         }
         let warn = force::warning(&path).map(|w| format!("\n\n{w}")).unwrap_or_default();
@@ -1434,6 +1456,78 @@ impl SizeupContent {
         h.invalidate();
     }
 
+    // ================= folders closed to the user's account, read as administrator =================
+
+    /// Has an administrator Choppy list the folders closed to the user's account (Windows asks for its OK first).
+    fn read_as_admin(&mut self, h: &mut Host) {
+        let Some(s) = self.scan.clone() else { return };
+        if !s.done() || self.admin_run.is_some() || self.deleting.is_some() {
+            return;
+        }
+        let dirs = s.closed();
+        if dirs.is_empty() {
+            return;
+        }
+        let paths: Vec<crate::sizeup::table::Work> = {
+            let t = lock(&s.tree);
+            dirs.iter().map(|&d| crate::sizeup::table::Work::List(crate::engine::paths::to_long(&t.path(d)))).collect()
+        };
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let o = out.clone();
+        let progress = (0..dirs.len()).map(|_| Arc::new(crate::sizeup::mft::Progress::default())).collect();
+        crate::sizeup::table::read(paths, progress, Arc::new(move |k, r| lock(&o).push((k, r))));
+        self.admin_run = Some((s, dirs, out));
+        h.win.set_timer(T_TICK, 100);
+        h.invalidate();
+    }
+
+    /// The administrator Choppy's lists, once all are in: they go in the tree; what didn't work is told.
+    fn admin_tick(&mut self, h: &mut Host) {
+        let Some((s, dirs, out)) = &self.admin_run else { return };
+        if lock(out).len() < dirs.len() {
+            return;
+        }
+        let (s, dirs, out) = (s.clone(), dirs.clone(), std::mem::take(&mut *lock(out)));
+        self.admin_run = None;
+        let same = self.scan.as_ref().is_some_and(|x| Arc::ptr_eq(x, &s));
+        let (mut read, mut failed) = (0usize, 0usize);
+        let mut why: Option<String> = None;
+        for (k, r) in out {
+            match r {
+                Ok(sub) if same => {
+                    if s.closed_read(dirs[k], &sub) {
+                        read += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failed += 1;
+                    why.get_or_insert(e);
+                }
+            }
+        }
+        if same {
+            self.ver += 1;
+            self.tick += 1;
+            self.sum_key = None;
+            self.segs_key = None;
+            self.rows_key = None;
+            self.note = (read > 0).then(|| format!("{} read", folders(read)));
+        }
+        if failed > 0 {
+            let mut text = format!("{} couldn't be read as administrator.", folders(failed));
+            if let Some(w) = why {
+                text += &format!("
+
+{w}");
+            }
+            dialogs::show(Some(h.win), if read == 0 { "The folders weren't read" } else { "Not every folder could be read" }, &text, "OK", None, |_| {});
+        }
+        h.invalidate();
+    }
+
     /// The ring piece at a point of the window (None: not on a piece; Some(None): the middle).
     fn ring_at(&self, h: &Host, x: f64, y: f64) -> Option<Option<usize>> {
         let r = h.last.as_ref()?.find("Rings")?.rect;
@@ -1509,7 +1603,7 @@ impl SizeupContent {
                 let t = lock(&s.tree);
                 let sel = self.sel.map(|i| String::from_utf16_lossy(view::name_of(&t, i))).unwrap_or_default();
                 format!(
-                    "done={} files={} folders={} bytes={} rows={} sel={} segs={} secs={:.3} table={} unread={} held={} holders={}",
+                    "done={} files={} folders={} bytes={} rows={} sel={} segs={} secs={:.3} table={} unread={} held={} closed={} admin={} holders={}",
                     s.done() as i32,
                     t.dirs[0].total.files,
                     t.dirs[0].total.dirs,
@@ -1521,6 +1615,8 @@ impl SizeupContent {
                     s.table_percent().map(|p| p as i64).unwrap_or(-1),
                     s.unread(),
                     s.held().len(),
+                    s.closed().len(),
+                    crate::sizeup::table::admin_on_ask() as i32,
                     match &self.held {
                         None => "-".to_string(),
                         Some(x) if x.run.is_some() => "reading".to_string(),
@@ -1559,6 +1655,7 @@ impl SizeupContent {
                     "files" => COL_FILES,
                     "modified" => COL_MOD,
                     "held" => HELD,
+                    "admin" => ADMIN_READ,
                     r if r.starts_with("drive ") => DRIVE + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("row ") => ROW + r[4..].parse::<u32>().unwrap_or(0),
                     _ => return "unknown".into(),
@@ -1736,6 +1833,7 @@ impl Content for SizeupContent {
             }
             RESCAN => self.rescan(h),
             HELD => self.ask_held(h, false),
+            ADMIN_READ => self.read_as_admin(h),
             SIZE_TAB | DISK_TAB => {
                 self.on_disk = id == DISK_TAB;
                 self.ver += 1;
@@ -1767,7 +1865,7 @@ impl Content for SizeupContent {
                 }
             }
             PICK => {
-                if let Some(p) = crate::sys::pick_folder(h.win.raw(), "Choose a folder to size up") {
+                if let Some(p) = crate::sys::pick_folder(h.win.raw(), "Choose a folder to look into") {
                     self.start(h, vec![p]);
                 }
             }
@@ -2026,7 +2124,8 @@ impl Content for SizeupContent {
                     self.finish(h, d, f);
                 }
                 self.held_tick(h);
-                if self.scan.as_ref().is_none_or(|s| s.done()) && self.deleting.is_none() && self.held.as_ref().is_none_or(|x| x.holders.is_some() && x.run.is_none()) {
+                self.admin_tick(h);
+                if self.scan.as_ref().is_none_or(|s| s.done()) && self.deleting.is_none() && self.held.as_ref().is_none_or(|x| x.holders.is_some() && x.run.is_none()) && self.admin_run.is_none() {
                     h.win.kill_timer(T_TICK);
                 }
                 h.invalidate();
@@ -2080,6 +2179,7 @@ impl Content for SizeupContent {
         if let Some(s) = self.scan.take() {
             s.cancel();
         }
+        crate::sizeup::table::cool_down();
         crate::app::sizeup_closed();
     }
 }
@@ -2087,6 +2187,8 @@ impl Content for SizeupContent {
 /// Makes the Size up window (on the start page, or scanning `roots`) and shows it.
 pub fn create(roots: Option<Vec<WString>>) -> Option<Rc<RefCell<SizeupWindow>>> {
     let g = crate::app::gfx();
+    // the administrator Choppy a drive's reading uses gets going while the window opens
+    crate::sizeup::table::warm_up();
     let park = crate::testhook::park();
     let spec = Spec { title: "Choppy".into(), resizable: true, minimize: true, maximize: true, taskbar: !park, ..Default::default() };
     let w = Window::create(&g, &spec, Sizing::Free(false), 46.0, SizeupContent::new())?;

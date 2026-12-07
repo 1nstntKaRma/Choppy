@@ -226,6 +226,8 @@ fn parse(r: &[u8], frn: u32, out: &mut Piece) {
                 if resident {
                     if let Some(v) = value(a) {
                         rec.size = v.len() as u64;
+                        // kept in the record itself: a listing says its size rounded up to 8 bytes, so this does too
+                        rec.alloc = (rec.size + 7) & !7;
                         rec.has_data = true;
                     }
                 } else if a.len() >= 64 && u64_at(a, 16) == 0 {
@@ -749,10 +751,10 @@ mod tests {
         files.sort();
         assert_eq!(
             files,
-            vec![(r"T:\Docs\a.txt".into(), 5000, 8192), (r"T:\link.txt".into(), 5000, 8192), (r"T:\s.ini".into(), 10, 0)]
+            vec![(r"T:\Docs\a.txt".into(), 5000, 8192), (r"T:\link.txt".into(), 5000, 8192), (r"T:\s.ini".into(), 10, 16)]
         );
-        assert_eq!(t.dirs[0].total, Sums { bytes: 10010, alloc: 16384, files: 3, dirs: 1 });
-        assert_eq!(t.dirs[0].own, Sums { bytes: 5010, alloc: 8192, files: 2, dirs: 1 });
+        assert_eq!(t.dirs[0].total, Sums { bytes: 10010, alloc: 16400, files: 3, dirs: 1 });
+        assert_eq!(t.dirs[0].own, Sums { bytes: 5010, alloc: 8208, files: 2, dirs: 1 });
         assert_eq!(t.dirs[1].newest, 300, "a folder is as new as what is in it");
         assert_eq!(t.exts[t.files[t.files_of(1).next().unwrap()].ext as usize].to_string_lossy(), "txt");
 

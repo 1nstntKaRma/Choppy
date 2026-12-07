@@ -180,7 +180,7 @@ function Install-ForUser([string]$Mode) {
     $s.Description = 'Choppy - fast, clear file copy'
     $s.Save()
     Start-Process $Installed -ArgumentList '--menu' -Wait
-    Say "  [Installed] Choppy $version - right-click a folder: Paste with Choppy, Size up with Choppy" Green
+    Say "  [Installed] Choppy $version - right-click a folder: Paste with Choppy, SizeUp Folder (SizeUp Drive on drives)" Green
     $default = switch ($Mode) { 'Apply' { $true } 'RightClick' { $false } default { $isNew -or $wasDefault } }
     if ($default) {
         Start-Process $Installed -ArgumentList '--takeover', 'on'

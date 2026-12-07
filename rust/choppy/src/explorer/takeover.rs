@@ -179,7 +179,8 @@ fn write_verbs() -> Result<(), String> {
         let arg = if parent.contains("Background") { "%V" } else { "%1" };
         set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" paste \"{arg}\""))])?;
         let k = key(&format!(r"{parent}\{SIZEUP_VERB}"));
-        set_values(&k, &[("MUIVerb", "Size up with Choppy".into()), ("Icon", format!("\"{exe}\",0"))])?;
+        let name = if parent.contains("Drive") { "SizeUp Drive" } else { "SizeUp Folder" };
+        set_values(&k, &[("MUIVerb", name.into()), ("Icon", format!("\"{exe}\",0"))])?;
         set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" --sizeup \"{arg}\""))])?;
     }
     Ok(())

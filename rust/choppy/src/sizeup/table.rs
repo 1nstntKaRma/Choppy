@@ -8,12 +8,17 @@
 //! one line for each piece of work (`job=C|<folder's file id, 0 = the whole drive>` or `list=<folder>`), does them at
 //! once and leaves each tree next to the record as `<record>.<n>.tree` (or why not as `<record>.<n>.fail`);
 //! `<record>.progress` says how far each one is, `<record>.control` = "cancel=0,2" stops those.
+//!
+//! The Size up window starts one ahead (`warm_up`): a record with `standby=1` and no work, the work coming later in
+//! `<record>.work` (or "quit"), so a drive's reading starts without waiting for an administrator Choppy to get going.
+//! Only where Windows starts one without asking (any program of the user's could have one then), and it ends by itself
+//! when nothing comes (STANDBY_WAIT), when the window closes or when this Choppy is gone.
 #![deny(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use super::mft::{self, Progress};
 use super::tree::Tree;
@@ -41,9 +46,97 @@ pub enum Work {
 
 pub type Done = Arc<dyn Fn(usize, Result<Tree, String>) + Send + Sync>;
 
+/// How long a standby administrator Choppy waits for work before it ends; used by this side only this long.
+const STANDBY_WAIT: Duration = Duration::from_secs(120);
+const STANDBY_USE: Duration = Duration::from_secs(110);
+
+/// The administrator Choppy started ahead.
+enum Slot {
+    Empty,
+    Starting,
+    Ready { record: PathBuf, proc: sys::Process, at: Instant },
+}
+
+static STANDBY: Mutex<Slot> = Mutex::new(Slot::Empty);
+static STANDBY_CV: Condvar = Condvar::new();
+
+/// Starts an administrator Choppy ahead (the Size up window opened), where Windows does that without asking.
+pub fn warm_up() {
+    if sys::is_admin() || !helper_usable() {
+        return;
+    }
+    {
+        let mut g = super::scan::lock(&STANDBY);
+        match &*g {
+            Slot::Starting => return,
+            Slot::Ready { proc, at, .. } if !proc.has_exited() && at.elapsed() < STANDBY_USE => return,
+            _ => {}
+        }
+        if let Slot::Ready { record, .. } = std::mem::replace(&mut *g, Slot::Starting) {
+            let _ = handoff::write_atomic(&handoff::with_ext(&record, ".work"), "quit");
+        }
+    }
+    std::thread::spawn(|| {
+        let started = save_record("standby=1\n").ok().and_then(|record| match launch(&record) {
+            Ok(proc) => Some(Slot::Ready { record, proc, at: Instant::now() }),
+            Err(_) => {
+                clean(&record, 0);
+                None
+            }
+        });
+        *super::scan::lock(&STANDBY) = started.unwrap_or(Slot::Empty);
+        STANDBY_CV.notify_all();
+    });
+}
+
+/// Ends the administrator Choppy started ahead, if it is still waiting (the window closed).
+pub fn cool_down() {
+    let mut g = super::scan::lock(&STANDBY);
+    if let Slot::Ready { record, .. } = std::mem::replace(&mut *g, Slot::Empty) {
+        let _ = handoff::write_atomic(&handoff::with_ext(&record, ".work"), "quit");
+    }
+}
+
+/// The administrator Choppy started ahead, still waiting (one starting is waited for), taken for this work.
+fn take_standby(work: &[Work]) -> Option<(PathBuf, sys::Process)> {
+    let mut g = super::scan::lock(&STANDBY);
+    let until = Instant::now() + Duration::from_secs(10);
+    while matches!(*g, Slot::Starting) && Instant::now() < until {
+        g = STANDBY_CV.wait_timeout(g, Duration::from_millis(200)).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+    }
+    if !matches!(*g, Slot::Ready { .. }) {
+        return None;
+    }
+    let Slot::Ready { record, proc, at } = std::mem::replace(&mut *g, Slot::Empty) else { return None };
+    if proc.has_exited() || at.elapsed() >= STANDBY_USE || handoff::write_atomic(&handoff::with_ext(&record, ".work"), &lines(work)).is_err() {
+        let _ = handoff::write_atomic(&handoff::with_ext(&record, ".work"), "quit");
+        return None;
+    }
+    Some((record, proc))
+}
+
 /// The administrator Choppy can be used now (this one is, or Windows starts one without asking).
 fn helper_usable() -> bool {
-    !std::env::var("CHOPPY_SIZEUP_TABLE").is_ok_and(|v| v.trim() == "0") && (sys::is_admin() || sys::elevates_silently())
+    !std::env::var("CHOPPY_SIZEUP_TABLE").is_ok_and(|v| v.trim() == "0") && !forced_prompt() && (sys::is_admin() || sys::elevates_silently())
+}
+
+/// Testing: acts as if Windows asked for an administrator's OK (CHOPPY_SIZEUP_PROMPT=1).
+fn forced_prompt() -> bool {
+    std::env::var("CHOPPY_SIZEUP_PROMPT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Windows asks for an administrator's OK before an administrator Choppy starts: folders closed to the user's account
+/// are listed that way only when the user chooses to.
+pub fn admin_on_ask() -> bool {
+    static ASKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKS.get_or_init(|| {
+        !std::env::var("CHOPPY_SIZEUP_TABLE").is_ok_and(|v| v.trim() == "0") && !sys::is_admin() && (forced_prompt() || !sys::elevates_silently())
+    })
+}
+
+/// A place on a drive of this PC (the administrator Choppy can list its closed folders).
+pub fn on_this_pc(root: &WString) -> bool {
+    on_letter(root).is_some_and(|(l, _)| local(l))
 }
 
 /// `root`'s drive letter and the rest of its path ("\Users"; "" for the drive itself), when it is on a drive letter.
@@ -166,8 +259,8 @@ fn unhex(s: &str) -> Option<WString> {
     units.map(WString::from_units)
 }
 
-/// The record the administrator Choppy reads: who asked, test mode, the work.
-fn save_record(work: &[Work]) -> Result<PathBuf, String> {
+/// The record the administrator Choppy reads: who asked, test mode, the work (its lines).
+fn save_record(work: &str) -> Result<PathBuf, String> {
     let dir = app_paths::job_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     clean_stale(&dir);
@@ -176,7 +269,7 @@ fn save_record(work: &[Work]) -> Result<PathBuf, String> {
     if app_paths::test_mode() {
         text += &format!("testdata={}\n", app_paths::data_dir().to_string_lossy());
     }
-    text += &lines(work);
+    text += work;
     handoff::write_atomic(&path, &text).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -191,7 +284,7 @@ fn clean(record: &Path, jobs: usize) {
             let _ = std::fs::remove_file(out_file(record, n, ext));
         }
     }
-    for ext in [".progress", ".progress.tmp", ".control", ".control.tmp", ".result", ".result.tmp"] {
+    for ext in [".progress", ".progress.tmp", ".control", ".control.tmp", ".result", ".result.tmp", ".work", ".work.tmp"] {
         let _ = std::fs::remove_file(handoff::with_ext(record, ext));
     }
     let _ = std::fs::remove_file(record);
@@ -214,15 +307,20 @@ fn clean_stale(dir: &Path) {
 fn elevated(work: Vec<Work>, progress: Vec<Arc<Progress>>, done: Done) {
     let fail = |which: &[usize], why: &str| which.iter().for_each(|&n| done(n, Err(why.to_string())));
     let all: Vec<usize> = (0..work.len()).collect();
-    let record = match save_record(&work) {
-        Ok(r) => r,
-        Err(e) => return fail(&all, &e),
-    };
-    let proc = match launch(&record) {
-        Ok(p) => p,
-        Err(code) => {
-            clean(&record, work.len());
-            return fail(&all, &sys::win32_message(code));
+    let (record, proc) = match take_standby(&work) {
+        Some(x) => x,
+        None => {
+            let record = match save_record(&lines(&work)) {
+                Ok(r) => r,
+                Err(e) => return fail(&all, &e),
+            };
+            match launch(&record) {
+                Ok(p) => (record, p),
+                Err(code) => {
+                    clean(&record, work.len());
+                    return fail(&all, &sys::win32_message(code));
+                }
+            }
         }
     };
     let mut pending = all;
@@ -313,6 +411,29 @@ fn work_in(text: &str) -> Vec<Work> {
         .collect()
 }
 
+/// A standby administrator Choppy waits for its work (None: none came, or "quit", or the Choppy that started it is gone).
+fn standby_work(record: &Path, text: &str) -> Option<Vec<Work>> {
+    let parent: i32 = text.lines().find_map(|l| l.strip_prefix("parent=")).and_then(|p| p.trim().parse().ok()).unwrap_or(0);
+    let file = handoff::with_ext(record, ".work");
+    let start = Instant::now();
+    let mut n = 0u32;
+    while start.elapsed() < STANDBY_WAIT {
+        if let Ok(b) = std::fs::read(&file) {
+            let t = String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b)).to_string();
+            if t.trim() == "quit" {
+                return None;
+            }
+            return Some(work_in(&t));
+        }
+        n += 1;
+        if n.is_multiple_of(50) && !handoff::alive(parent) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
 /// `Choppy.exe --sizeup-table <record> <sha256>` (as administrator): does the record's readings, each tree left next
 /// to the record. Exit code 0 = all read, 2 = some couldn't be, 1 = not a record this Choppy wrote.
 pub fn cli(args: &[WString]) -> i32 {
@@ -321,7 +442,18 @@ pub fn cli(args: &[WString]) -> i32 {
         return 1;
     }
     let Ok(m) = std::fs::read(&record) else { return 1 };
-    let work = work_in(&String::from_utf8_lossy(m.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&m)));
+    let text = String::from_utf8_lossy(m.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&m)).to_string();
+    let work = if text.lines().any(|l| l.trim() == "standby=1") {
+        match standby_work(&record, &text) {
+            Some(w) => w,
+            None => {
+                clean(&record, 0);
+                return 0;
+            }
+        }
+    } else {
+        work_in(&text)
+    };
     let progress: Vec<Arc<Progress>> = work.iter().map(|_| Arc::new(Progress::default())).collect();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {

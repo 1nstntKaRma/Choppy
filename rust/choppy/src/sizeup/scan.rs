@@ -90,6 +90,8 @@ struct Place {
     closed: Mutex<Vec<u32>>,
     ask: bool,
     asked: AtomicBool,
+    /// on a drive of this PC
+    local: bool,
     closed_progress: Arc<Progress>,
     /// its folders another program keeps to itself (the listing failed with a sharing violation)
     held: Mutex<Vec<u32>>,
@@ -172,6 +174,7 @@ impl Scan {
                 unread: AtomicU64::new(0),
                 closed: Mutex::new(Vec::new()),
                 ask: table::closed_listable(r),
+                local: table::on_this_pc(r),
                 asked: AtomicBool::new(false),
                 closed_progress: Arc::new(Progress::default()),
                 held: Mutex::new(Vec::new()),
@@ -412,12 +415,27 @@ impl Scan {
         self.places.iter().filter(|p| p.winner.load(SeqCst) != TABLE).flat_map(|p| lock(&p.held).clone()).collect()
     }
 
+    /// Folders closed to the user's account the administrator Choppy wasn't asked to list (on drives of this PC, in
+    /// places not read from their table).
+    pub fn closed(&self) -> Vec<u32> {
+        self.places.iter().filter(|p| p.local && !p.asked.load(SeqCst) && p.winner.load(SeqCst) != TABLE).flat_map(|p| lock(&p.closed).clone()).collect()
+    }
+
     /// A held folder listed again: it goes in place of the empty one. Whether it could be read this time.
     pub fn held_read(&self, dir: u32, sub: &Tree) -> bool {
+        self.read_again(dir, sub, |p| &p.held)
+    }
+
+    /// A closed folder listed by the administrator Choppy (the user chose to): it goes in place of the empty one.
+    pub fn closed_read(&self, dir: u32, sub: &Tree) -> bool {
+        self.read_again(dir, sub, |p| &p.closed)
+    }
+
+    fn read_again(&self, dir: u32, sub: &Tree, list: impl Fn(&Place) -> &Mutex<Vec<u32>>) -> bool {
         let ok = sub.dirs[0].flags & (tree::DENIED | tree::FAILED) == 0;
         let mut t = lock(&self.tree);
         for p in self.places.iter().filter(|p| p.winner.load(SeqCst) != TABLE) {
-            let mut held = lock(&p.held);
+            let mut held = lock(list(p));
             let Some(k) = held.iter().position(|&d| d == dir) else { continue };
             let still = sub.dirs.iter().filter(|d| d.flags & (tree::DENIED | tree::FAILED) != 0).count() as u64;
             t.graft(dir, sub);
