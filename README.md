@@ -81,6 +81,7 @@ Non-interactive: `-Shell Apply`, `-Shell RightClick`, `-Shell Revert` or `-Shell
 See what fills a drive or a folder: right-click it → **Size up with Choppy**, or open Choppy and pick a drive, the whole PC or a folder.
 
 - The scan shows while it runs: folders biggest first, rings around the folder you pick, its kinds of files (videos, pictures, programs...) and its biggest files - by **Size** or **On disk**.
+- **Quick on NTFS drives:** where Windows lets Choppy run as administrator without asking, a whole drive is read from its own file table, and folders Windows keeps closed to your account are counted too. Elsewhere the folders are listed as usual.
 - Right-click anything: open, show in Explorer, properties, copy the path, rescan a folder.
 - **Del** sends it to the Recycle Bin, **Shift+Del** deletes it for good. **Force delete** (as administrator) closes programs running from inside, takes ownership, releases other programs' hold on it, and leaves what Windows still holds for the next restart.
 - Windows' own folders, Program Files and your profile's main folders are never deleted.

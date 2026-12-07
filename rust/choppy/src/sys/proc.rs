@@ -9,7 +9,9 @@ use windows::Win32::Globalization::{
     DATE_SHORTDATE, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SDECIMAL, LOCALE_SSHORTTIME, LOCALE_STHOUSAND,
     TIME_FORMAT_FLAGS,
 };
-use windows::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid};
+use windows::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, PSID, TOKEN_QUERY, TokenElevationType, WinBuiltinAdministratorsSid,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Power::{EXECUTION_STATE, SetThreadExecutionState};
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
@@ -17,7 +19,8 @@ use windows::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetSystemTimePreciseAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
+    PROCESS_SYNCHRONIZE,
     SetThreadPriority, Sleep, THREAD_PRIORITY_ABOVE_NORMAL, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -457,4 +460,23 @@ pub fn background_quiet() {
         let _ = SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
+}
+
+/// Windows starts a program as administrator for this user without asking: an administrator's Choppy running with
+/// the limited half of its rights (TokenElevationTypeLimited) on a PC whose User Account Control is set to "Elevate
+/// without prompting" (ConsentPromptBehaviorAdmin = 0). Size up then reads whole drives from their tables.
+pub fn elevates_silently() -> bool {
+    let limited = unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut kind = 0i32;
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenElevationType, Some(&mut kind as *mut i32 as *mut c_void), 4, &mut len).is_ok();
+        let _ = CloseHandle(tok);
+        ok && kind == 3
+    };
+    const UAC: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    limited && super::hklm_dword(UAC, "EnableLUA") != Some(0) && super::hklm_dword(UAC, "ConsentPromptBehaviorAdmin") == Some(0)
 }

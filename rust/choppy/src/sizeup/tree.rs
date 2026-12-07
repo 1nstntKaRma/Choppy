@@ -221,6 +221,44 @@ impl Tree {
         out
     }
 
+    /// Folder `d` and everything below it, as a tree of its own (named by `d`'s path).
+    pub fn extract(&self, d: u32) -> Tree {
+        let mut t = Tree::new(&self.path(d), false);
+        let order = self.subtree(d);
+        let mut map: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        map.insert(d, 0);
+        let r = &self.dirs[d as usize];
+        t.dirs[0].own = r.own;
+        t.dirs[0].total = r.total;
+        t.dirs[0].newest = r.newest;
+        t.dirs[0].flags = r.flags & !VIRTUAL;
+        for &x in &order[1..] {
+            let s = &self.dirs[x as usize];
+            let id = t.dirs.len() as u32;
+            let parent = map[&s.parent];
+            map.insert(x, id);
+            let name = t.add_name(self.name(s.name));
+            t.dirs.push(Dir { parent, name, files: (0, 0), children: Vec::new(), own: s.own, total: s.total, newest: s.newest, flags: s.flags });
+            t.dirs[parent as usize].children.push(id);
+        }
+        let mut ext_map: HashMap<u16, u16> = HashMap::new();
+        for &x in &order {
+            let first = t.files.len() as u32;
+            for fi in self.files_of(x) {
+                let f = &self.files[fi];
+                let ext = *ext_map.entry(f.ext).or_insert_with(|| {
+                    let mut n: Vec<u16> = vec![b'x' as u16, b'.' as u16];
+                    n.extend_from_slice(self.exts[f.ext as usize].units());
+                    t.ext_id(if f.ext == 0 { None } else { ext_key(&n) })
+                });
+                let (at, len) = t.add_name(&self.names[f.name_at as usize..f.name_at as usize + f.name_len as usize]);
+                t.files.push(File { name_at: at, name_len: len, dir: map[&x], ext, ..*f });
+            }
+            t.dirs[map[&x] as usize].files = (first, t.files.len() as u32 - first);
+        }
+        t
+    }
+
     /// Takes a folder out of the totals (it was deleted): everything above it shrinks, it stays empty.
     pub fn remove_dir(&mut self, d: u32) {
         let gone = self.dirs[d as usize].total;
@@ -333,6 +371,143 @@ impl Tree {
         let (start, count) = self.dirs[d as usize].files;
         (start as usize..(start + count) as usize).filter(|&i| self.files[i].dir != NONE)
     }
+
+    /// The tree as bytes: how a Choppy started as administrator hands over a drive it read (from_bytes takes it back).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(48 + self.names.len() * 2 + self.dirs.len() * 92 + self.files.len() * 36);
+        b.extend_from_slice(MAGIC);
+        for n in [self.dirs.len(), self.files.len(), self.names.len(), self.exts.len()] {
+            b.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+        for e in &self.exts {
+            b.extend_from_slice(&(e.units().len() as u16).to_le_bytes());
+            e.units().iter().for_each(|c| b.extend_from_slice(&c.to_le_bytes()));
+        }
+        self.names.iter().for_each(|c| b.extend_from_slice(&c.to_le_bytes()));
+        for d in &self.dirs {
+            b.extend_from_slice(&d.parent.to_le_bytes());
+            b.extend_from_slice(&d.name.0.to_le_bytes());
+            b.extend_from_slice(&d.name.1.to_le_bytes());
+            b.extend_from_slice(&[d.flags, 0]);
+            b.extend_from_slice(&d.files.0.to_le_bytes());
+            b.extend_from_slice(&d.files.1.to_le_bytes());
+            for s in [&d.own, &d.total] {
+                for v in [s.bytes, s.alloc, s.files, s.dirs] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            b.extend_from_slice(&d.newest.to_le_bytes());
+        }
+        for f in &self.files {
+            b.extend_from_slice(&f.size.to_le_bytes());
+            b.extend_from_slice(&f.alloc.to_le_bytes());
+            b.extend_from_slice(&f.mtime.to_le_bytes());
+            b.extend_from_slice(&f.name_at.to_le_bytes());
+            b.extend_from_slice(&f.dir.to_le_bytes());
+            b.extend_from_slice(&f.name_len.to_le_bytes());
+            b.extend_from_slice(&f.ext.to_le_bytes());
+        }
+        b
+    }
+
+    /// A tree back from to_bytes; None = not one (cut short, another format).
+    pub fn from_bytes(b: &[u8]) -> Option<Tree> {
+        let mut r = Reader { b, at: 0 };
+        if r.take(8)? != MAGIC {
+            return None;
+        }
+        let (nd, nf, nn, ne) = (r.u64()? as usize, r.u64()? as usize, r.u64()? as usize, r.u64()? as usize);
+        // what the counts promise must be there (a broken file can't make it reserve the world)
+        if nn.checked_mul(2)?.checked_add(nd.checked_mul(92)?)?.checked_add(nf.checked_mul(36)?)? > b.len() || ne > u16::MAX as usize + 1 {
+            return None;
+        }
+        let mut t = Tree { dirs: Vec::with_capacity(nd), files: Vec::with_capacity(nf), names: Vec::with_capacity(nn), exts: Vec::new(), ext_ids: HashMap::new(), generation: 0 };
+        for i in 0..ne {
+            let len = r.u16()? as usize;
+            let e: Vec<u16> = (0..len).map(|_| r.u16()).collect::<Option<_>>()?;
+            if i > 0 {
+                let mut n: Vec<u16> = vec![b'x' as u16, b'.' as u16];
+                n.extend_from_slice(&e);
+                if let Some(k) = ext_key(&n) {
+                    t.ext_ids.insert(k, i as u16);
+                }
+            }
+            t.exts.push(WString::from_units(e));
+        }
+        let names = r.take(nn * 2)?;
+        t.names.extend(names.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)));
+        for _ in 0..nd {
+            let parent = r.u32()?;
+            let name = (r.u32()?, r.u16()?);
+            let flags = r.take(2)?[0];
+            let files = (r.u32()?, r.u32()?);
+            let mut s = [0u64; 8];
+            for v in &mut s {
+                *v = r.u64()?;
+            }
+            let newest = r.u64()? as i64;
+            t.dirs.push(Dir {
+                parent,
+                name,
+                files,
+                children: Vec::new(),
+                own: Sums { bytes: s[0], alloc: s[1], files: s[2], dirs: s[3] },
+                total: Sums { bytes: s[4], alloc: s[5], files: s[6], dirs: s[7] },
+                newest,
+                flags,
+            });
+        }
+        for _ in 0..nf {
+            let (size, alloc, mtime) = (r.u64()?, r.u64()?, r.u64()? as i64);
+            let (name_at, dir, name_len, ext) = (r.u32()?, r.u32()?, r.u16()?, r.u16()?);
+            t.files.push(File { size, alloc, mtime, name_at, dir, name_len, ext });
+        }
+        // every reference must point inside the tree (a folder's parent comes before it)
+        let ok_name = |at: u32, len: u16| (at as usize).checked_add(len as usize).is_some_and(|e| e <= t.names.len());
+        for (i, d) in t.dirs.iter().enumerate() {
+            let parent_ok = if i == 0 { d.parent == NONE } else { (d.parent as usize) < i };
+            if !parent_ok || !ok_name(d.name.0, d.name.1) || (d.files.0 as usize).checked_add(d.files.1 as usize)? > t.files.len() {
+                return None;
+            }
+        }
+        for f in &t.files {
+            if !ok_name(f.name_at, f.name_len) || (f.dir != NONE && f.dir as usize >= t.dirs.len()) || f.ext as usize >= t.exts.len().max(1) {
+                return None;
+            }
+        }
+        for i in 1..t.dirs.len() {
+            let p = t.dirs[i].parent as usize;
+            t.dirs[p].children.push(i as u32);
+        }
+        if t.dirs.is_empty() {
+            return None;
+        }
+        Some(t)
+    }
+}
+
+const MAGIC: &[u8; 8] = b"CHSZTRE1";
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(s)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +557,63 @@ mod tests {
         assert_eq!(t.dirs[0].total, Sums::default());
         assert!(t.dirs[0].children.is_empty());
         assert_eq!(t.dirs[1].flags & GONE, GONE);
+    }
+
+    /// A tree handed over as bytes comes back the same; a cut or changed one doesn't come back.
+    #[test]
+    fn bytes_round_trip() {
+        let mut t = Tree::new(&WString::from(r"C:\"), false);
+        let n = t.add_name(&w("Users"));
+        t.dirs.push(Dir { parent: 0, name: n, files: (0, 2), children: vec![], own: Sums { bytes: 150, alloc: 8192, files: 2, dirs: 0 }, total: Sums { bytes: 150, alloc: 8192, files: 2, dirs: 0 }, newest: 77, flags: LISTED | LINK });
+        t.dirs[0].children.push(1);
+        t.dirs[0].own.dirs = 1;
+        t.dirs[0].total = Sums { bytes: 150, alloc: 8192, files: 2, dirs: 1 };
+        for (name, size) in [("a.MP4", 100u64), ("b.txt", 50)] {
+            let (at, len) = t.add_name(&w(name));
+            let ext = t.ext_id(ext_key(&w(name)));
+            t.files.push(File { size, alloc: 4096, mtime: 5, name_at: at, dir: 1, name_len: len, ext });
+        }
+        let b = t.to_bytes();
+        let u = Tree::from_bytes(&b).unwrap();
+        assert_eq!(u.dirs.len(), 2);
+        assert_eq!(u.dirs[0].children, vec![1]);
+        assert_eq!(u.dirs[0].total, t.dirs[0].total);
+        assert_eq!((u.dirs[1].flags, u.dirs[1].newest, u.dirs[1].files), (LISTED | LINK, 77, (0, 2)));
+        assert_eq!(u.file_path(&u.files[0]).to_string_lossy(), r"C:\Users\a.MP4");
+        assert_eq!(u.exts[u.files[0].ext as usize].to_string_lossy(), "mp4");
+        let mut u = u;
+        assert_eq!(u.ext_id(ext_key(&w("c.mp4"))), u.files[0].ext, "the extensions are known again");
+        assert!(Tree::from_bytes(&b[..b.len() - 1]).is_none(), "cut short");
+        let mut bad = b.clone();
+        let at = b.len() - 36 + 28; // the last file's folder
+        bad[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(Tree::from_bytes(&bad).is_none(), "a file in a folder that isn't there");
+    }
+
+    /// A folder taken out as a tree of its own keeps its folders, files and totals.
+    #[test]
+    fn extract_a_folder() {
+        let mut t = Tree::new(&WString::from(r"C:\"), false);
+        let n = t.add_name(&w("Users"));
+        t.dirs.push(Dir { parent: 0, name: n, files: (0, 0), children: vec![], own: Sums::default(), total: Sums::default(), newest: 0, flags: LISTED });
+        t.dirs[0].children.push(1);
+        let n = t.add_name(&w("me"));
+        t.dirs.push(Dir { parent: 1, name: n, files: (0, 2), children: vec![], own: Sums { bytes: 150, alloc: 8192, files: 2, dirs: 0 }, total: Sums { bytes: 150, alloc: 8192, files: 2, dirs: 0 }, newest: 9, flags: LISTED });
+        t.dirs[1].children.push(2);
+        t.dirs[1].own.dirs = 1;
+        t.dirs[1].total = Sums { bytes: 150, alloc: 8192, files: 2, dirs: 1 };
+        for (name, size) in [("a.MP4", 100u64), ("b", 50)] {
+            let (at, len) = t.add_name(&w(name));
+            let ext = t.ext_id(ext_key(&w(name)));
+            t.files.push(File { size, alloc: 4096, mtime: 5, name_at: at, dir: 2, name_len: len, ext });
+        }
+        let u = t.extract(1);
+        assert_eq!(u.path(0).to_string_lossy(), r"C:\Users");
+        assert_eq!((u.dirs.len(), u.dirs[0].children.clone(), u.dirs[0].total), (2, vec![1], t.dirs[1].total));
+        let mut files: Vec<String> = u.files.iter().map(|f| u.file_path(f).to_string_lossy()).collect();
+        files.sort();
+        assert_eq!(files, vec![r"C:\Users\me\a.MP4".to_string(), r"C:\Users\me\b".to_string()]);
+        assert_eq!((u.exts[u.files[0].ext as usize].to_string_lossy(), u.files[1].ext), ("mp4".to_string(), 0));
     }
 
     /// A folder scanned again on its own replaces what the tree had for it.

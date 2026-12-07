@@ -4,6 +4,8 @@
 pub mod delete;
 pub mod force;
 pub mod kinds;
+pub mod mft;
 pub mod scan;
+pub mod table;
 pub mod tree;
 pub mod view;

@@ -25,7 +25,7 @@ pub fn is_admin() -> bool {
 /// Administrator copy, very first thing: an elevated start gets a fresh environment, so test mode (scratch data
 /// folder, test hook, windows off-screen) comes along in the record instead.
 pub fn prepare(args: &[WString]) {
-    if args.len() < 2 || !(args[0].eq_str(ARG) || args[0].eq_str(crate::sizeup::force::ARG)) {
+    if args.len() < 2 || !(args[0].eq_str(ARG) || args[0].eq_str(crate::sizeup::force::ARG) || args[0].eq_str(crate::sizeup::table::ARG)) {
         return;
     }
     let record = PathBuf::from(args[1].to_os());

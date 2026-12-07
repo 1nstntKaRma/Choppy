@@ -36,6 +36,7 @@ pub fn run(args: &[WString]) -> i32 {
             "--install" => install::install(),
             "--sizeup-scan" => sizeup_scan::sizeup_scan(args),
             "--force-delete" => crate::sizeup::force::cli(args),
+            "--sizeup-table" => crate::sizeup::table::cli(args),
             _ => {
                 eprintln!("not ported yet: {first}");
                 1

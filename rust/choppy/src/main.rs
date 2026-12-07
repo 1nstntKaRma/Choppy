@@ -53,7 +53,7 @@ fn main() {
     let first = args.first().map(|a| a.to_string_lossy()).unwrap_or_default();
     if matches!(
         first.as_str(),
-        "--cli" | "--selftest" | "--where" | "--usb" | "--benchmark" | "--shellcopy" | "--plan-dump" | "--benchcopy" | "--diag" | "--install" | "--sizeup-scan" | "--force-delete"
+        "--cli" | "--selftest" | "--where" | "--usb" | "--benchmark" | "--shellcopy" | "--plan-dump" | "--benchcopy" | "--diag" | "--install" | "--sizeup-scan" | "--force-delete" | "--sizeup-table"
     ) {
         std::process::exit(cli::run(&args));
     }

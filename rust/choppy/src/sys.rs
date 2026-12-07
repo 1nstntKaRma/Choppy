@@ -10,6 +10,7 @@ mod file;
 pub mod force;
 pub mod gfx;
 mod hook;
+pub mod mft;
 mod io;
 mod ipc;
 mod net;

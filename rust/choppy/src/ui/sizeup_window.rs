@@ -516,7 +516,7 @@ impl SizeupContent {
         };
         let secs = s.elapsed().as_secs_f64();
         let took = if secs < 10.0 { format!("{} s", format::num(secs, 1, 1)) } else { format::short(s.elapsed()) };
-        let unread = s.unread.load(std::sync::atomic::Ordering::Relaxed);
+        let unread = s.unread();
         let mut status = hstack().right().vcenter();
         let tabs = hstack()
             .child(Self::tab(ui, SIZE_TAB, !self.on_disk, "Size", "The files' sizes"))
@@ -529,7 +529,7 @@ impl SizeupContent {
                     .m(0.0, 0.0, 16.0, 0.0)
                     .child(text(G_WARNING, icons(13.0), WARN).vcenter().m(0.0, 1.0, 6.0, 0.0))
                     .child(text(format!("{} {} not read", format::count(unread as i64), if unread == 1 { "folder" } else { "folders" }), sf(13.0, NORMAL), WARN).vcenter())
-                    .tip("Windows keeps these folders closed to your account (some system folders), so what is in them isn't counted."),
+                    .tip("Windows didn't let Choppy open these folders (some system folders, or folders another program keeps to itself), so what is in them isn't counted."),
             );
         }
         if let Some(d) = &self.deleting {
@@ -549,7 +549,11 @@ impl SizeupContent {
             let can_stop = matches!(d.run.way, Way::Permanent | Way::Force) && !p.cancel.load(Relaxed);
             status.push(button(ui, STOP_DELETE, &BTN_CANCEL, Th::hv(16.0, 0.0), can_stop, |fg| text("Stop", sf(13.5, SEMI), fg)).h(34.0).min_w(70.0).vcenter());
         } else if running {
-            status.push(text(format!("Scanning...  {took}"), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 14.0, 0.0));
+            let line = match s.table_percent() {
+                Some(pct) => format!("Scanning...  {pct}%  ·  {took}"),
+                None => format!("Scanning...  {took}"),
+            };
+            status.push(text(line, sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 14.0, 0.0));
             status.push(button(ui, STOP, &BTN_CANCEL, Th::hv(16.0, 0.0), true, |fg| text("Stop", sf(13.5, SEMI), fg)).h(34.0).min_w(70.0).vcenter());
         } else {
             let what = if s.canceled() { format!("Stopped after {took}") } else { format!("Scanned in {took}") };
@@ -1257,7 +1261,7 @@ impl SizeupContent {
                 let t = lock(&s.tree);
                 let sel = self.sel.map(|i| String::from_utf16_lossy(view::name_of(&t, i))).unwrap_or_default();
                 format!(
-                    "done={} files={} folders={} bytes={} rows={} sel={} segs={} secs={:.3}",
+                    "done={} files={} folders={} bytes={} rows={} sel={} segs={} secs={:.3} table={}",
                     s.done() as i32,
                     t.dirs[0].total.files,
                     t.dirs[0].total.dirs,
@@ -1265,7 +1269,8 @@ impl SizeupContent {
                     self.rows.len(),
                     sel,
                     self.segs.len(),
-                    s.elapsed().as_secs_f64()
+                    s.elapsed().as_secs_f64(),
+                    s.table_percent().map(|p| p as i64).unwrap_or(-1)
                 )
             }
             "rows" => {
