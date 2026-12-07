@@ -920,6 +920,37 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Text turned `deg` degrees clockwise about (cx, cy), its middle there (Chopping Trees' names along their ring
+    /// pieces). Drawn from its layout each time: the pixel copies `text` keeps are for upright text.
+    pub fn text_turned(&mut self, t: &Text, cx: f64, cy: f64, deg: f64) {
+        let Some(layout) = &t.layout else { return };
+        let mut pos = 0;
+        let mut first = None;
+        for &(len, c) in t.runs.iter() {
+            let b = self.brush(c);
+            if first.is_none() {
+                first = b.clone();
+            }
+            if let Some(b) = b {
+                unsafe {
+                    let _ = layout.SetDrawingEffect(&b, DWRITE_TEXT_RANGE { startPosition: pos, length: len });
+                }
+            }
+            pos += len;
+        }
+        let Some(b) = first else { return };
+        let (x, y) = (cx - t.w / 2.0, cy - t.h / 2.0);
+        let oy = if t.dw_baseline < 0.0 { y } else { y + t.line_shift + t.asc - t.dw_baseline };
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.t.rt.GetTransform(&mut old);
+            let turn = Matrix3x2::rotation_around(deg as f32, Vector2 { X: cx as f32, Y: cy as f32 });
+            self.t.rt.SetTransform(&(turn * old));
+            self.t.rt.DrawTextLayout(v2(x, oy), layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.t.rt.SetTransform(&old);
+        }
+    }
+
     /// Drawn in software, laying a text's glyphs into pixels is most of a frame's work (a copy window: ~35 texts,
     /// 10 frames a second, the same words in most of them). A text is drawn once into a bitmap of its own, at the
     /// same place within a pixel and with the same colors, and the bitmap is copied pixel for pixel after that - from

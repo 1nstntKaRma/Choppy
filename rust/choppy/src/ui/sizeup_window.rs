@@ -18,8 +18,9 @@ use crate::sizeup::scan::{self, Scan, lock};
 use crate::sizeup::tree::{self, Tree};
 use crate::sizeup::view::{self, Item, Row, Seg, SortBy, Summary};
 use crate::sys::force::{LinkInfo, link_info};
-use crate::sys::gfx::{Cap, Image, Rect};
-use crate::sys::win::{self, Spec};
+use crate::sys::gfx::{Canvas, Cap, Font, Image, Rect, TextOpts};
+use crate::engine::settings::Settings;
+use crate::sys::win::{self, Cursor, Spec};
 use crate::ui::dialogs;
 use crate::ui::format::{self, When};
 use crate::ui::host::{Content, Host, Sizing, T_USER, Window};
@@ -54,6 +55,12 @@ const COL_SIZE: u32 = 21;
 const COL_FILES: u32 = 22;
 const COL_MOD: u32 = 23;
 const UNDO: u32 = 24;
+/// the dividers between the panes (dragged to size them)
+const SPLIT_SIDE: u32 = 25;
+const SPLIT_RINGS: u32 = 26;
+const SPLIT_PLACES: u32 = 27;
+const PLACES_BAR: u32 = 28;
+const PAGE_BAR: u32 = 29;
 /// the parts of the path above the rings: CRUMB + n
 const CRUMB: u32 = 100;
 /// the start page's drives: DRIVE + n
@@ -62,6 +69,8 @@ const DRIVE: u32 = 300;
 const KIND: u32 = 400;
 /// the biggest files: BIG + n
 const BIG: u32 = 1000;
+/// the start page's places (This PC, the drives, the folders under them, Desktop...): PLACE + n
+const PLACE: u32 = 10_000;
 /// the tree's rows: ROW + n
 const ROW: u32 = 1_000_000;
 
@@ -78,6 +87,8 @@ const M_RESCAN_HERE: u32 = 9;
 
 const T_TICK: usize = T_USER + 1;
 const T_DRIVES: usize = T_USER + 2;
+/// the layout is saved a moment after it was changed
+const T_SAVE: usize = T_USER + 3;
 
 /// a row of the tree
 const RH: f64 = 26.0;
@@ -90,9 +101,26 @@ const W_FILES: f64 = 86.0;
 const W_MOD: f64 = 104.0;
 /// the scroll bar's room
 const GUTTER: f64 = 8.0;
-/// the right side (rings, kinds)
-const SIDE_W: f64 = 392.0;
-const RING_H: f64 = 300.0;
+/// the title bar's height (the window is dragged by it)
+const CAPTION: f64 = 46.0;
+/// a divider between two panes
+const SPLIT: f64 = 7.0;
+/// the side (rings, kinds) and the tree at least
+const SIDE_MIN: f64 = 360.0;
+const TREE_MIN: f64 = 440.0;
+/// the rings' area and the list under them at least
+const RINGS_MIN: f64 = 220.0;
+const LIST_MIN: f64 = 140.0;
+/// the start page's places pane: its width, its rows
+const PLACES_MIN: f64 = 190.0;
+const PLACES_MAX: f64 = 480.0;
+const PLACE_RH: f64 = 30.0;
+const PLACE_INDENT: f64 = 14.0;
+/// "Kinds of files / Biggest files", stacked in the rings' bottom left corner (not a row of their own)
+const TABS_W: f64 = 128.0;
+const TAB_H: f64 = 29.0;
+const TABS_H: f64 = 2.0 * TAB_H + 10.0;
+const TABS_M: f64 = 10.0;
 /// rings drawn around the center
 const DEPTH: u8 = 4;
 /// the side list's rows
@@ -114,6 +142,125 @@ pub struct DriveCard {
     total: u64,
     free: u64,
     fixed: bool,
+}
+
+/// A folder of the user's the places pane offers (Desktop, Documents...): its name, path, glyph and the glyph's color.
+#[derive(Clone)]
+pub struct Known {
+    label: String,
+    path: WString,
+    glyph: &'static str,
+    color: u32,
+    /// a little room above it (the first of a group)
+    gap: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PlaceKind {
+    /// This PC: every drive inside it
+    Pc,
+    Drive,
+    /// Desktop, Documents...: index into `known`
+    Known(usize),
+    Folder,
+}
+
+/// A line of the start page's places pane, as Explorer's own pane: This PC and its drives, the folders in them (each
+/// opened with its arrow), the user's own folders. A click scans it.
+struct Place {
+    label: String,
+    /// empty: This PC
+    path: WString,
+    kind: PlaceKind,
+    depth: u16,
+    open: bool,
+    /// its folders (indexes into `places`): None until they are listed
+    kids: Option<Vec<usize>>,
+    listing: bool,
+    /// a hidden folder: shown dimmer
+    hidden: bool,
+    /// a little room above it (the user's folders after the drives)
+    gap: bool,
+}
+
+/// A line of the places pane: a place, or "Looking..." under one being listed.
+#[derive(Clone, Copy)]
+enum PlaceRow {
+    At(usize),
+    Looking(u16),
+}
+
+/// The window as the user left it (Settings' TreesWindow): where it was (not maximized: screen pixels, left, top,
+/// width, height), maximized or not, the panes (the side's share of the width, the rings' share of the side's height,
+/// the places pane's width), the side's list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    rect: Option<(i32, i32, i32, i32)>,
+    max: bool,
+    side: f64,
+    rings: f64,
+    places: f64,
+    big: bool,
+}
+
+impl Layout {
+    const DEFAULT: Layout = Layout { rect: None, max: false, side: 0.42, rings: 0.56, places: 250.0, big: false };
+
+    fn parse(s: &str) -> Layout {
+        let v: Vec<f64> = s.split(',').map(|x| x.trim().parse::<f64>().unwrap_or(f64::NAN)).collect();
+        let mut l = Layout::DEFAULT;
+        if v.len() < 9 {
+            return l;
+        }
+        if v[..4].iter().all(|x| x.is_finite()) && v[2] >= 200.0 && v[3] >= 150.0 {
+            l.rect = Some((v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32));
+        }
+        l.max = v[4] == 1.0;
+        if v[5].is_finite() {
+            l.side = v[5].clamp(0.1, 0.9);
+        }
+        if v[6].is_finite() {
+            l.rings = v[6].clamp(0.1, 0.9);
+        }
+        if v[7].is_finite() {
+            l.places = v[7].clamp(PLACES_MIN, PLACES_MAX);
+        }
+        l.big = v[8] == 1.0;
+        l
+    }
+
+    fn text(&self) -> String {
+        let (x, y, w, h) = self.rect.unwrap_or((0, 0, 0, 0));
+        format!("{x},{y},{w},{h},{},{:.4},{:.4},{:.0},{}", self.max as i32, self.side, self.rings, self.places, self.big as i32)
+    }
+
+    fn saved() -> Layout {
+        Settings::current().trees_window.as_deref().map(Layout::parse).unwrap_or(Layout::DEFAULT)
+    }
+}
+
+/// A scrolled list of the window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pane {
+    /// the folder tree
+    List,
+    /// kinds / biggest files
+    Side,
+    /// the start page's places
+    Places,
+    /// the start page itself
+    Page,
+}
+
+impl Pane {
+    fn name(self) -> &'static str {
+        match self {
+            Pane::List => "List",
+            Pane::Side => "Side",
+            Pane::Places => "Places",
+            Pane::Page => "Page",
+        }
+    }
 }
 
 pub struct SizeupContent {
@@ -174,6 +321,34 @@ pub struct SizeupContent {
     undo: Vec<Undo>,
     /// the last delete went to the Recycle Bin (or an Undo ran): "Undo" is offered beside the note
     undo_offer: bool,
+    // ---- the layout (kept in the settings)
+    /// the side's share of the width, the rings' share of the side's height, the places pane's width (DIPs)
+    side_frac: f64,
+    rings_frac: f64,
+    places_w: f64,
+    /// where the window is while neither maximized nor minimized (screen pixels: left, top, width, height)
+    normal: Option<(i32, i32, i32, i32)>,
+    /// the window's size (DIPs, as last painted)
+    win_size: (f64, f64),
+    /// a divider held: where on it the mouse took it
+    split_grab: f64,
+    /// the title the window has now (Choppy / Chopping Trees / Trees Chopped)
+    title: String,
+    // ---- the start page
+    known: Vec<Known>,
+    places: Vec<Place>,
+    /// the places opened (lower-case paths; "" = This PC), kept when the drives change
+    place_open: HashSet<String>,
+    places_top: f64,
+    places_grab: Option<f64>,
+    page_top: f64,
+    page_grab: Option<f64>,
+    /// the press on a place hit its arrow (it opened or closed): no scan on its click
+    place_arrow: bool,
+    /// when a click on a place started a scan (a double click's second press is left alone)
+    started: Option<Instant>,
+    /// the inner ring's folders and their colors
+    ring_colors: HashMap<u32, u32>,
 }
 
 /// One item moved to the Recycle Bin: where it is there, and what the tree took out for it.
@@ -260,7 +435,25 @@ struct Deleting {
 
 impl SizeupContent {
     fn new() -> SizeupContent {
+        let l = Layout::saved();
         SizeupContent {
+            side_frac: l.side,
+            rings_frac: l.rings,
+            places_w: l.places,
+            normal: l.rect,
+            win_size: (0.0, 0.0),
+            split_grab: 0.0,
+            title: String::new(),
+            known: Vec::new(),
+            places: Vec::new(),
+            place_open: std::iter::once(String::new()).collect(),
+            places_top: 0.0,
+            places_grab: None,
+            page_top: 0.0,
+            page_grab: None,
+            place_arrow: false,
+            started: None,
+            ring_colors: HashMap::new(),
             icon: None,
             is_max: false,
             scan: None,
@@ -274,7 +467,7 @@ impl SizeupContent {
             grab: None,
             side_top: 0.0,
             side_grab: None,
-            tab_big: false,
+            tab_big: l.big,
             rows: Vec::new(),
             rows_key: None,
             ver: 0,
@@ -335,7 +528,7 @@ impl SizeupContent {
         self.ver += 1;
         self.tick += 1;
         h.win.set_timer(T_TICK, 100);
-        h.win.set_title(&format!("{} - Chopping Trees", self.root_text()));
+        self.sync_title(h);
         h.invalidate();
     }
 
@@ -366,9 +559,9 @@ impl SizeupContent {
         self.rows.clear();
         self.segs.clear();
         self.sum = None;
-        h.win.set_title("Choppy");
         crate::sizeup::table::warm_up();
         self.look_at_drives(h);
+        self.sync_title(h);
         h.invalidate();
     }
 
@@ -385,17 +578,161 @@ impl SizeupContent {
         self.drives = None;
         let w = h.win.raw();
         std::thread::spawn(move || {
-            let found = std::panic::catch_unwind(drives_now).unwrap_or_default();
+            let found = std::panic::catch_unwind(|| (drives_now(), known_now())).unwrap_or_default();
             win::post(Box::new(move || {
                 crate::app::with_sizeup(move |c, h| {
                     if h.win.raw() != w {
                         return;
                     }
-                    c.drives = Some(found);
+                    c.drives = Some(found.0);
+                    c.known = found.1;
+                    c.make_places(h);
                     h.invalidate();
                 })
             }));
         });
+    }
+
+    // ================= the places pane =================
+
+    /// "" for This PC, else the lower-case path: what stays open when the places are made again.
+    fn place_key(p: &WString) -> String {
+        p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    }
+
+    /// The places again (the drives were looked at): This PC with its drives, the user's own folders. What was open
+    /// stays open (its folders are listed again).
+    fn make_places(&mut self, h: &mut Host) {
+        self.places.clear();
+        let place = |label: String, path: WString, kind: PlaceKind, depth: u16, gap: bool, open: &HashSet<String>| Place {
+            open: open.contains(&Self::place_key(&path)),
+            label,
+            path,
+            kind,
+            depth,
+            kids: None,
+            listing: false,
+            hidden: false,
+            gap,
+        };
+        let mut pc = place("This PC".into(), WString::new(), PlaceKind::Pc, 0, false, &self.place_open);
+        // the drives right after it
+        pc.kids = Some((1..=self.drives.as_ref().map_or(0, |d| d.len())).collect());
+        self.places.push(pc);
+        let drives: Vec<DriveCard> = self.drives.iter().flatten().cloned().collect();
+        for d in drives {
+            self.places.push(place(d.title.clone(), d.root.clone(), PlaceKind::Drive, 1, false, &self.place_open));
+        }
+        for (i, k) in self.known.iter().enumerate() {
+            self.places.push(place(k.label.clone(), k.path.clone(), PlaceKind::Known(i), 0, k.gap, &self.place_open));
+        }
+        for i in 0..self.places.len() {
+            if self.places[i].open {
+                self.list_place(h, i);
+            }
+        }
+    }
+
+    /// Lists a place's folders on a thread (a drive asleep or a network drive can take seconds).
+    fn list_place(&mut self, h: &Host, i: usize) {
+        let Some(p) = self.places.get_mut(i) else { return };
+        if p.listing || p.kids.is_some() || p.path.is_empty() {
+            return;
+        }
+        p.listing = true;
+        let path = p.path.clone();
+        let w = h.win.raw();
+        std::thread::spawn(move || {
+            let found = std::panic::catch_unwind(|| folders_in(&path)).unwrap_or_default();
+            win::post(Box::new(move || {
+                crate::app::with_sizeup(move |c, h| {
+                    if h.win.raw() != w {
+                        return;
+                    }
+                    c.listed(h, &path, found);
+                    h.invalidate();
+                })
+            }));
+        });
+    }
+
+    /// A place's folders came: they go under it (the ones open before are listed too).
+    fn listed(&mut self, h: &Host, path: &WString, found: Vec<(String, WString, bool)>) {
+        let Some(i) = self.places.iter().position(|p| p.listing && p.path == *path) else { return };
+        let depth = self.places[i].depth + 1;
+        let mut kids = Vec::new();
+        for (label, path, hidden) in found {
+            let open = self.place_open.contains(&Self::place_key(&path));
+            kids.push(self.places.len());
+            self.places.push(Place { label, path, kind: PlaceKind::Folder, depth, open, kids: None, listing: false, hidden, gap: false });
+        }
+        self.places[i].listing = false;
+        self.places[i].kids = Some(kids.clone());
+        for k in kids {
+            if self.places[k].open {
+                self.list_place(h, k);
+            }
+        }
+    }
+
+    /// The places pane's lines, as far as places are open.
+    fn place_rows(&self) -> Vec<PlaceRow> {
+        let mut out = Vec::new();
+        let mut is_kid = vec![false; self.places.len()];
+        for p in &self.places {
+            for &k in p.kids.iter().flatten() {
+                if k < is_kid.len() {
+                    is_kid[k] = true;
+                }
+            }
+        }
+        fn walk(c: &SizeupContent, i: usize, out: &mut Vec<PlaceRow>) {
+            out.push(PlaceRow::At(i));
+            let p = &c.places[i];
+            if !p.open {
+                return;
+            }
+            match &p.kids {
+                Some(kids) => {
+                    for &k in kids {
+                        walk(c, k, out);
+                    }
+                }
+                None if p.listing => out.push(PlaceRow::Looking(p.depth + 1)),
+                None => {}
+            }
+        }
+        for (i, kid) in is_kid.iter().enumerate() {
+            if !kid {
+                walk(self, i, &mut out);
+            }
+        }
+        out
+    }
+
+    /// A place opened or closed (its folders listed the first time).
+    fn toggle_place(&mut self, h: &Host, i: usize) {
+        let Some(p) = self.places.get_mut(i) else { return };
+        p.open = !p.open;
+        let key = Self::place_key(&p.path);
+        if p.open {
+            self.place_open.insert(key);
+            self.list_place(h, i);
+        } else {
+            self.place_open.remove(&key);
+        }
+    }
+
+    /// A place clicked: it is scanned (This PC: every drive inside it).
+    fn scan_place(&mut self, h: &mut Host, i: usize) {
+        let Some(p) = self.places.get(i) else { return };
+        let roots: Vec<WString> = match p.kind {
+            PlaceKind::Pc => self.drives.iter().flatten().filter(|d| d.fixed).map(|d| d.root.clone()).collect(),
+            _ => vec![p.path.clone()],
+        };
+        if !roots.is_empty() {
+            self.start(h, roots);
+        }
     }
 
     // ================= what is shown, from the tree =================
@@ -424,6 +761,8 @@ impl SizeupContent {
         self.segs_key = Some(key);
         self.segs = view::rings(t, center, DEPTH, self.on_disk);
         self.seg_hot = None;
+        // the folder's own folders: their bars in the tree take their colors in the rings
+        self.ring_colors = self.segs.iter().filter(|s| s.ring == 0).filter_map(|s| if let Item::Dir(d) = s.item { Some((d, s.color)) } else { None }).collect();
     }
 
     fn ensure_summary(&mut self, t: &Tree, center: u32, running: bool) {
@@ -496,29 +835,104 @@ impl SizeupContent {
 
     // ================= building =================
 
-    fn title_bar(&self, ui: &UiState) -> El {
-        let mut left = hstack().vcenter().m(16.0, 0.0, 0.0, 0.0).child(image(self.icon.clone()).size(20.0, 20.0));
-        if self.scan.is_some() {
-            left.push(text("Chopping Trees", sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter());
-            left.push(text(self.root_text(), sf(14.0, NORMAL), DIM).m(12.0, 0.0, 0.0, 1.0).vcenter());
-        } else {
-            left.push(text("Choppy", sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter());
+    /// Choppy on the start page; Chopping Trees while a scan runs, Trees Chopped once it is done.
+    fn state_title(&self) -> &'static str {
+        match &self.scan {
+            None => "Choppy",
+            Some(s) if s.done() => "Trees Chopped",
+            Some(_) => "Chopping Trees",
         }
-        let mut right = hstack();
-        if self.scan.is_some() {
-            right.push(title_button(ui, HOME, false, "\u{E80F}", 13.0, 46.0).tip("Start page: drives, the whole PC or a folder"));
+    }
+
+    /// The window's own title (the taskbar, Alt+Tab).
+    fn window_title(&self) -> String {
+        match &self.scan {
+            None => "Choppy".into(),
+            Some(_) => format!("{} - {}", self.root_text(), self.state_title()),
         }
-        right.push(title_button(ui, SETTINGS, false, G_SETTINGS, 13.0, 46.0).tip("Settings"));
+    }
+
+    /// The window's title as things stand (also while it is minimized and not drawn: the taskbar shows it).
+    fn sync_title(&mut self, h: &Host) {
+        let title = self.window_title();
+        if title != self.title {
+            h.win.set_title(&title);
+            self.title = title;
+        }
+    }
+
+    /// The left of the title bar over the tree: the icon, the title, what was scanned (dragging it moves the window).
+    fn title_left(&self) -> El {
+        grid(&[Len::Auto, Len::Auto, Len::Star(1.0)], &[])
+            .m(16.0, 0.0, 8.0, 0.0)
+            .child(image(self.icon.clone()).size(20.0, 20.0).vcenter())
+            .child(text(self.state_title(), sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter().col(1))
+            .child(text(self.root_text(), sf(14.0, NORMAL), DIM).trimmed().m(12.0, 0.0, 0.0, 1.0).vcenter().col(2))
+    }
+
+    /// The title bar's buttons: the start page (while a scan shows), Settings, minimize, maximize, close.
+    fn caption_buttons(&self, ui: &UiState) -> El {
+        let mut right = hstack().right().top();
+        if self.scan.is_some() {
+            right.push(title_button(ui, HOME, false, "\u{E80F}", 13.0, CAPTION).tip("Start page: another drive or folder"));
+        }
+        right.push(title_button(ui, SETTINGS, false, G_SETTINGS, 13.0, CAPTION).tip("Settings"));
         right.push(fill(SEP, 0.0).size(1.0, 18.0).vcenter().m(4.0, 0.0, 4.0, 0.0));
-        right.push(title_button(ui, MIN, false, G_MINIMIZE, 10.0, 46.0).tip("Minimize"));
-        right.push(title_button(ui, MAX, false, if self.is_max { G_RESTORE } else { G_MAXIMIZE }, 10.0, 46.0).tip(if self.is_max { "Restore" } else { "Maximize" }));
-        right.push(title_button(ui, CLOSE, true, G_CLOSE, 12.0, 46.0).tip("Close"));
-        grid(&[Len::Star(1.0), Len::Auto], &[]).child(left).child(right.col(1))
+        right.push(title_button(ui, MIN, false, G_MINIMIZE, 10.0, CAPTION).tip("Minimize"));
+        right.push(title_button(ui, MAX, false, if self.is_max { G_RESTORE } else { G_MAXIMIZE }, 10.0, CAPTION).tip(if self.is_max { "Restore" } else { "Maximize" }));
+        right.push(title_button(ui, CLOSE, true, G_CLOSE, 12.0, CAPTION).tip("Close"));
+        right
+    }
+
+    /// The Files and Modified columns' widths: in a narrow tree they give their room to the names (Modified first),
+    /// so a name is not cut to a few letters.
+    fn col_widths(&self) -> (f64, f64) {
+        const NAME_MIN: f64 = 240.0;
+        if self.win_size.0 <= 0.0 {
+            return (W_FILES, W_MOD);
+        }
+        let tree_w = (1.0 - self.side_share()) * (self.win_size.0 - 2.0 - SPLIT);
+        let room = tree_w - W_SIZE - W_PCT - GUTTER - 30.0;
+        if room - W_FILES - W_MOD >= NAME_MIN {
+            (W_FILES, W_MOD)
+        } else if room - W_FILES >= NAME_MIN {
+            (W_FILES, 0.0)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// The side's share of the width: as the user left it, kept inside what this window's width allows.
+    fn side_share(&self) -> f64 {
+        let w = self.win_size.0 - 2.0 - SPLIT;
+        if w <= 0.0 {
+            return self.side_frac;
+        }
+        let (lo, hi) = (SIDE_MIN / w, 1.0 - TREE_MIN / w);
+        if lo > hi { SIDE_MIN / (SIDE_MIN + TREE_MIN) } else { self.side_frac.clamp(lo, hi) }
+    }
+
+    /// The rings' share of the side's height (under its title bar), likewise.
+    fn rings_share(&self) -> f64 {
+        let h = self.win_size.1 - 2.0 - CAPTION - SPLIT;
+        if h <= 0.0 {
+            return self.rings_frac;
+        }
+        let (lo, hi) = (RINGS_MIN / h, 1.0 - LIST_MIN / h);
+        if lo > hi { RINGS_MIN / (RINGS_MIN + LIST_MIN) } else { self.rings_frac.clamp(lo, hi) }
+    }
+
+    /// The places pane's width (DIPs), leaving the start page room.
+    fn places_width(&self) -> f64 {
+        let max = if self.win_size.0 > 0.0 { (self.win_size.0 - 2.0 - SPLIT - 420.0).max(PLACES_MIN) } else { PLACES_MAX };
+        self.places_w.clamp(PLACES_MIN, PLACES_MAX.min(max))
     }
 
     // ---------- the start page ----------
 
-    fn start_page(&self, ui: &UiState) -> El {
+    /// The start page: the places pane down the left (This PC, its drives, the folders in them, the user's own
+    /// folders), the drives as cards on the right.
+    fn start_page(&mut self, ui: &UiState) -> El {
         let card = |id: u32, glyph: &str, title: String, sub: String, bar: Option<f64>| -> El {
             let hot = ui.is_hot(id);
             let mut g = grid(&[Len::Px(40.0), Len::Star(1.0)], &[Len::Auto, Len::Auto, Len::Auto])
@@ -577,18 +991,92 @@ impl SizeupContent {
             .child(card(WHOLE, "\u{E977}", "Whole PC".into(), whole_sub, None))
             .child(card(PICK, "\u{ED25}", "Choose a folder...".into(), "Any folder, on any drive or the network".into(), None));
         let page = vstack()
-            .m(36.0, 26.0, 22.0, 20.0)
-            .child(text("What should Choppy look into?", display(24.0, SEMI), TEXT))
-            .child(
-                text("See what fills a drive, a folder or the whole PC. Explorer's right-click menu has it too: SizeUp Folder and SizeUp Drive.", sf(14.0, NORMAL), DIM)
-                    .wrapped()
-                    .m(0.0, 6.0, 0.0, 22.0),
-            )
+            .m(32.0, 10.0, 22.0, 20.0)
             .child(text("DRIVES", T_CAP, LABEL).m(0.0, 0.0, 0.0, 10.0))
             .child(drives)
             .child(text("MORE", T_CAP, LABEL).m(0.0, 10.0, 0.0, 10.0))
             .child(more);
-        scroll(0.0, page)
+        // the heading in the title bar, beside the window's buttons: no row of its own
+        let band = grid(&[Len::Star(1.0), Len::Auto], &[])
+            .child(text("Select folder / drive to scan", display(21.0, SEMI), TEXT).trimmed().vcenter().m(32.0, 2.0, 12.0, 0.0))
+            .child(self.caption_buttons(ui).col(1));
+        let right = grid(&[], &[Len::Px(CAPTION), Len::Star(1.0)])
+            .child(band)
+            .child(scroll(self.page_top, page).bar(PAGE_BAR, ui.hot == PAGE_BAR || ui.pressed == PAGE_BAR).named("Page").row(1));
+        grid(&[Len::Px(self.places_width()), Len::Px(SPLIT), Len::Star(1.0)], &[])
+            .child(self.places_pane(ui))
+            .child(divider(ui, SPLIT_PLACES, true).col(1))
+            .child(right.col(2))
+    }
+
+    /// The places pane, top to bottom of the window: Choppy's name on top (the title bar), then the places.
+    fn places_pane(&self, ui: &UiState) -> El {
+        let band = hstack()
+            .vcenter()
+            .m(16.0, 0.0, 0.0, 0.0)
+            .child(image(self.icon.clone()).size(20.0, 20.0).vcenter())
+            .child(text("Choppy", sf(15.0, SEMI), 0xFFE9ECF0).m(10.0, 0.0, 0.0, 1.0).vcenter());
+        let rows = self.place_rows();
+        let mut list = vstack().m(6.0, 2.0, 8.0, 12.0);
+        if rows.is_empty() {
+            list.push(text("Looking at the drives...", sf(13.0, NORMAL), FAINT).m(12.0, 6.0, 0.0, 0.0));
+        }
+        for r in rows {
+            match r {
+                PlaceRow::At(i) => {
+                    if self.places[i].gap {
+                        list.push(fill(SEP, 0.0).h(1.0).m(10.0, 7.0, 10.0, 7.0));
+                    }
+                    list.push(self.place_row(ui, i));
+                }
+                PlaceRow::Looking(depth) => {
+                    list.push(panel().h(PLACE_RH).child(text("Looking...", sf(12.5, NORMAL), FAINT).vcenter().m(4.0 + depth as f64 * PLACE_INDENT + 42.0, 0.0, 0.0, 0.0)))
+                }
+            }
+        }
+        let pane = grid(&[], &[Len::Px(CAPTION), Len::Star(1.0)])
+            .child(band)
+            .child(scroll(self.places_top, list).bar(PLACES_BAR, ui.hot == PLACES_BAR || ui.pressed == PLACES_BAR).named("Places").row(1));
+        border(Some(Fill::Solid(0x26000000)), None, 0.0, 0.0, Th::default()).child(pane)
+    }
+
+    /// A line of the places pane: its arrow (opens it), its icon and name; "Scan" shows on it under the mouse.
+    fn place_row(&self, ui: &UiState, i: usize) -> El {
+        let p = &self.places[i];
+        let id = PLACE + i as u32;
+        let hot = ui.is_hot(id);
+        let lead = 4.0 + p.depth as f64 * PLACE_INDENT;
+        let arrow = if Self::can_open(p) {
+            text(if p.open { "\u{E70D}" } else { "\u{E76C}" }, icons(9.0), if hot { TEXT2 } else { FAINT }).center()
+        } else {
+            panel()
+        };
+        let icon = match p.kind {
+            PlaceKind::Pc => text("\u{E977}", icons(15.0), 0xFFAEB6C2),
+            PlaceKind::Drive => text("\u{EDA2}", icons(15.0), 0xFFAEB6C2),
+            PlaceKind::Known(k) => match self.known.get(k) {
+                Some(k) => text(k.glyph, icons(15.0), k.color),
+                None => folder_icon(),
+            },
+            PlaceKind::Folder => folder_icon(),
+        };
+        let mut g = grid(&[Len::Px(lead), Len::Px(16.0), Len::Px(28.0), Len::Star(1.0), Len::Auto], &[])
+            .child(arrow.col(1))
+            .child(icon.center().col(2))
+            .child(text(p.label.clone(), sf(13.5, NORMAL), if p.hidden { DIM } else { TEXT }).trimmed().vcenter().col(3));
+        if hot {
+            g.push(text("Scan", sf(12.5, SEMI), ACCENT_TEXT).vcenter().m(8.0, 0.0, 10.0, 0.0).col(4));
+        }
+        let tip = match p.kind {
+            PlaceKind::Pc => "Every drive inside this PC".to_string(),
+            _ => p.path.to_string_lossy(),
+        };
+        border(hot.then_some(Fill::Solid(HOT_BG)), None, 0.0, 6.0, Th::default()).h(PLACE_RH).id(id).hand().tip(tip).child(g)
+    }
+
+    /// A place has (or may have) folders to show under it.
+    fn can_open(p: &Place) -> bool {
+        p.kids.as_ref().is_none_or(|k| !k.is_empty())
     }
 
     // ---------- the results ----------
@@ -625,10 +1113,12 @@ impl SizeupContent {
         let took = if secs < 10.0 { format!("{} s", format::num(secs, 1, 1)) } else { format::short(s.elapsed()) };
         let unread = s.unread();
         let mut status = hstack().right().vcenter();
-        let tabs = hstack()
-            .child(Self::tab(ui, SIZE_TAB, !self.on_disk, "Size", "The files' sizes"))
-            .child(Self::tab(ui, DISK_TAB, self.on_disk, "On disk", "The room the files take on the disk (compressed files take less, files kept only online take none)"));
-        status.push(border(Some(Fill::Solid(0xFF1E2228)), Some(0xFF333A43), 1.0, 8.0, Th::all(3.0)).child(tabs).vcenter().m(0.0, 0.0, 18.0, 0.0));
+        // Size / On disk: beside the total it changes, not a row of its own
+        let size_tabs = border(Some(Fill::Solid(0xFF1E2228)), Some(0xFF333A43), 1.0, 8.0, Th::all(3.0)).child(
+            hstack()
+                .child(Self::tab(ui, SIZE_TAB, !self.on_disk, "Size", "The files' sizes"))
+                .child(Self::tab(ui, DISK_TAB, self.on_disk, "On disk", "The room the files take on the disk (compressed files take less, files kept only online take none)")),
+        );
         let held_reading = self.held.as_ref().filter(|x| x.run.is_some()).map(|x| x.reading);
         let admin_reading = self.admin_run.as_ref().filter(|r| Arc::ptr_eq(&r.0, s)).map(|r| r.1.len());
         if let Some(n) = admin_reading {
@@ -720,14 +1210,14 @@ impl SizeupContent {
                 .tip("Scans it again (F5)"),
             );
         }
-        let head = grid(&[Len::Auto, Len::Star(1.0)], &[])
-            .m(22.0, 8.0, 18.0, 12.0)
+        let head = grid(&[Len::Star(1.0), Len::Auto], &[])
+            .m(22.0, 0.0, 16.0, 12.0)
             .child(
                 vstack()
-                    .child(text(format::size(total as i64), display(28.0, SEMI), TEXT))
-                    .child(text(counts, sf(13.0, NORMAL), DIM).m(1.0, 1.0, 0.0, 0.0)),
+                    .child(hstack().child(text(format::size(total as i64), display(28.0, SEMI), TEXT).vcenter()).child(size_tabs.vcenter().m(16.0, 3.0, 0.0, 0.0)))
+                    .child(text(counts, sf(13.0, NORMAL), DIM).trimmed().m(1.0, 1.0, 0.0, 0.0)),
             )
-            .child(status.col(1));
+            .child(status.vcenter().m(12.0, 0.0, 0.0, 0.0).col(1));
         let anim = self.anim;
         let busy = running || self.deleting.is_some();
         let progress = draw((0.0, 0.0), move |cv, r| {
@@ -760,13 +1250,14 @@ impl SizeupContent {
             }
             panel().id(id).hand().child(hs.m(if right { 0.0 } else { 10.0 }, 0.0, if right { 12.0 } else { 0.0 }, 0.0))
         };
-        let header = grid(&[Len::Star(1.0), Len::Px(W_SIZE), Len::Px(W_PCT), Len::Px(W_FILES), Len::Px(W_MOD), Len::Px(GUTTER)], &[])
+        let (w_files, w_mod) = self.col_widths();
+        let header = grid(&[Len::Star(1.0), Len::Px(W_SIZE), Len::Px(W_PCT), Len::Px(w_files), Len::Px(w_mod), Len::Px(GUTTER)], &[])
             .h(30.0)
             .child(col_head(COL_NAME, "NAME", Some(SortBy::Name), false))
             .child(col_head(COL_SIZE, if self.on_disk { "ON DISK" } else { "SIZE" }, Some(SortBy::Size), true).col(1))
             .child(text("OF FOLDER", T_CAP, LABEL).vcenter().m(10.0, 0.0, 0.0, 0.0).col(2))
-            .child(col_head(COL_FILES, "FILES", Some(SortBy::Files), true).col(3))
-            .child(col_head(COL_MOD, "MODIFIED", Some(SortBy::Modified), false).col(4));
+            .child(col_head(COL_FILES, "FILES", Some(SortBy::Files), true).col(3).shown(w_files > 0.0))
+            .child(col_head(COL_MOD, "MODIFIED", Some(SortBy::Modified), false).col(4).shown(w_mod > 0.0));
         let bar_on = n as f64 * RH > self.list_h + 0.5;
         let first = ((self.top / RH).floor().max(0.0) as usize).min(n);
         let last = (first + (self.list_h / RH).ceil() as usize + 2).min(n);
@@ -785,19 +1276,25 @@ impl SizeupContent {
         }
         list.push(panel().h((n - last) as f64 * RH));
         let list = scroll(self.top, list).bar(BAR, ui.hot == BAR || ui.pressed == BAR).named("List");
-        let left = grid(&[], &[Len::Px(30.0), Len::Px(1.0), Len::Star(1.0)])
+        let tree = grid(&[], &[Len::Px(30.0), Len::Px(1.0), Len::Star(1.0)])
+            .m(8.0, 0.0, 2.0, 0.0)
             .child(header)
             .child(fill(SEP, 0.0).row(1))
             .child(panel().row(2).clip().child(list));
+        let left = grid(&[], &[Len::Px(CAPTION), Len::Auto, Len::Px(2.0), Len::Star(1.0)])
+            .child(self.title_left())
+            .child(head.row(1))
+            .child(progress.row(2))
+            .child(tree.row(3));
 
-        // ---- the side: the path, the rings, kinds / biggest files
+        // ---- the side, top to bottom of the window: the path, the rings, kinds / biggest files
         let side = self.side(ui, &t, center);
         drop(t);
-        let main = grid(&[Len::Star(1.0), Len::Px(1.0), Len::Px(SIDE_W)], &[])
-            .child(left.m(8.0, 0.0, 4.0, 0.0))
-            .child(fill(SEP, 0.0).col(1))
-            .child(side.col(2));
-        grid(&[], &[Len::Auto, Len::Px(2.0), Len::Star(1.0)]).child(head).child(progress.row(1)).child(main.row(2))
+        let f = self.side_share();
+        grid(&[Len::Star(1.0 - f), Len::Px(SPLIT), Len::Star(f)], &[])
+            .child(left)
+            .child(divider(ui, SPLIT_SIDE, true).col(1))
+            .child(side.col(2))
     }
 
     fn tab(ui: &UiState, id: u32, on: bool, label: &str, tip: &str) -> El {
@@ -875,7 +1372,12 @@ impl SizeupContent {
         } else {
             panel()
         };
-        let bar_c = if picked { ACCENT_TEXT } else { 0xFF4A90D9 };
+        // a folder in the rings' inner ring: its color there, so the tree and the rings read together
+        let ring_c = match r.item {
+            Item::Dir(d) => self.ring_colors.get(&d).copied(),
+            _ => None,
+        };
+        let bar_c = if picked { ACCENT_TEXT } else { ring_c.unwrap_or(0xFF4A90D9) };
         // -1: not read yet (or a link): no bar
         let no_bar = pct < 0.0;
         let fpct = (pct / 100.0).clamp(0.0, 1.0);
@@ -897,7 +1399,8 @@ impl SizeupContent {
             .child(chevron.col(1))
             .child(icon.col(2).vcenter())
             .child(label.trimmed().vcenter().col(3));
-        let g = grid(&[Len::Star(1.0), Len::Px(W_SIZE), Len::Px(W_PCT), Len::Px(W_FILES), Len::Px(W_MOD)], &[])
+        let (w_files, w_mod) = self.col_widths();
+        let g = grid(&[Len::Star(1.0), Len::Px(W_SIZE), Len::Px(W_PCT), Len::Px(w_files), Len::Px(w_mod)], &[])
             .child(name_cell)
             .child(text(size, sf(13.0, NORMAL), if dim { FAINT } else { TEXT2 }).right().vcenter().m(0.0, 0.0, 12.0, 0.0).col(1))
             .child(
@@ -909,8 +1412,8 @@ impl SizeupContent {
                     .child(text(Self::pct_text(pct), sf(12.0, NORMAL), DIM).vcenter().m(8.0, 0.0, 0.0, 0.0))
                     .col(2),
             )
-            .child(text(files, sf(13.0, NORMAL), DIM).right().vcenter().m(0.0, 0.0, 12.0, 0.0).col(3))
-            .child(text(modified, sf(12.5, NORMAL), FAINT).vcenter().m(10.0, 0.0, 0.0, 0.0).col(4));
+            .child(text(files, sf(13.0, NORMAL), DIM).right().vcenter().m(0.0, 0.0, 12.0, 0.0).col(3).shown(w_files > 0.0))
+            .child(text(modified, sf(12.5, NORMAL), FAINT).vcenter().m(10.0, 0.0, 0.0, 0.0).col(4).shown(w_mod > 0.0));
         let bg = if picked {
             Some(Fill::Solid(SEL_BG))
         } else if hot {
@@ -921,39 +1424,64 @@ impl SizeupContent {
         border(bg, None, 0.0, 5.0, Th::default()).h(RH).id(id).tip_opt(link_to.map(|(_, tip)| tip)).child(g)
     }
 
+    /// The side, top to bottom of the window: the path to the folder in the middle (beside the window's buttons), the
+    /// rings as big as their area allows (the switch between kinds and biggest files in its corner), a divider, the list.
     fn side(&mut self, ui: &UiState, t: &Tree, center: u32) -> El {
-        // the path to the folder in the middle: each part goes there
         let chain: Vec<u32> = {
             let mut v: Vec<u32> = t.ancestors(center).collect();
             v.reverse();
             v
         };
-        let mut crumbs = wrap().m(14.0, 12.0, 12.0, 0.0);
-        let skip = chain.len().saturating_sub(4);
-        if skip > 0 {
-            crumbs.push(text("...", sf(13.0, NORMAL), FAINT).vcenter().m(4.0, 3.0, 2.0, 0.0));
-            crumbs.push(text("\u{E76C}", icons(8.0), FAINT).vcenter().m(2.0, 4.0, 2.0, 0.0));
+        // as much of the path as fits beside the buttons, its end first (each part's width guessed from its letters)
+        let side_w = if self.win_size.0 > 0.0 { self.side_share() * (self.win_size.0 - 2.0 - SPLIT) } else { 480.0 };
+        let room = (side_w - (5.0 * 46.0 + 9.0) - 30.0).max(70.0);
+        let names: Vec<String> = chain.iter().map(|&d| String::from_utf16_lossy(t.name(t.dirs[d as usize].name))).collect();
+        let mut first = chain.len();
+        let mut used = 0.0;
+        for k in (0..chain.len()).rev() {
+            let w = (names[k].chars().count() as f64 * 7.4 + 12.0).min(150.0) + 16.0;
+            if first < chain.len() && used + w > room {
+                break;
+            }
+            used += w;
+            first = k;
         }
-        for (k, &d) in chain.iter().enumerate().skip(skip) {
+        let mut crumbs = hstack().vcenter().m(12.0, 0.0, 4.0, 0.0);
+        if first > 0 {
+            crumbs.push(text("...", sf(13.0, NORMAL), FAINT).vcenter().m(4.0, 0.0, 2.0, 0.0));
+            crumbs.push(text("\u{E76C}", icons(8.0), FAINT).vcenter().m(2.0, 1.0, 2.0, 0.0));
+        }
+        for (k, name) in names.iter().enumerate().skip(first) {
             let last = k + 1 == chain.len();
-            let label = String::from_utf16_lossy(t.name(t.dirs[d as usize].name));
             let id = CRUMB + k as u32;
             let fg = if last { TEXT } else if ui.is_hot(id) { LINK } else { DIM };
             crumbs.push(
                 border(ui.is_hot(id).then_some(Fill::Solid(0xFF262B32)), None, 0.0, 5.0, Th::hv(5.0, 3.0))
                     .id(id)
                     .hand()
-                    .child(text(label, sf(13.0, if last { SEMI } else { NORMAL }), fg).trimmed().max_w(170.0)),
+                    .vcenter()
+                    .tip(if last { "The folder in the middle of the rings" } else { "Shows this folder in the middle" })
+                    .child(text(name.clone(), sf(13.0, if last { SEMI } else { NORMAL }), fg).trimmed().max_w(150.0)),
             );
             if !last {
-                crumbs.push(text("\u{E76C}", icons(8.0), FAINT).vcenter().m(2.0, 4.0, 2.0, 0.0));
+                crumbs.push(text("\u{E76C}", icons(8.0), FAINT).vcenter().m(2.0, 1.0, 2.0, 0.0));
             }
         }
+        let band = grid(&[Len::Star(1.0), Len::Auto], &[]).child(panel().clip().child(crumbs)).child(self.caption_buttons(ui).col(1));
 
-        // the rings, and in the middle what is under the mouse (or the folder itself)
+        // the rings; in the middle what is under the mouse (or the folder itself); the names of the pieces they fit in
         let segs = self.segs.clone();
         let hot = self.seg_hot;
-        let rings = draw((0.0, 0.0), move |cv, r| draw_rings(cv, r, &segs, hot));
+        let labels: Vec<String> = segs
+            .iter()
+            .map(|s| match s.item {
+                Item::Dir(d) if s.ring < 2 && t.dirs[d as usize].flags & tree::LINK == 0 => {
+                    let n = String::from_utf16_lossy(t.name(t.dirs[d as usize].name));
+                    if n.chars().count() > 22 { n.chars().take(20).collect::<String>() + "…" } else { n }
+                }
+                _ => String::new(),
+            })
+            .collect();
         let shown = hot.and_then(|i| self.segs.get(i)).map(|s| s.item).unwrap_or(Item::Dir(center));
         let (label, amount) = match shown {
             Item::Files(d) => (format!("Files in {}", String::from_utf16_lossy(t.name(t.dirs[d as usize].name))), view::item_amount(t, shown, self.on_disk)),
@@ -974,29 +1502,33 @@ impl SizeupContent {
             }
             _ => (format::size(amount as i64), sub),
         };
-        let middle = vstack()
-            .center()
-            .max_w(128.0)
-            .child(text(label, sf(12.5, SEMI), TEXT2).trimmed().ha(Al::Center))
-            .child(text(big, display(19.0, SEMI), TEXT).ha(Al::Center).m(0.0, 1.0, 0.0, 1.0))
-            .child(text(sub, sf(11.5, NORMAL), DIM).trimmed().ha(Al::Center));
-        let ring_panel = panel().h(RING_H).m(8.0, 4.0, 8.0, 0.0).id(RINGS).named("Rings").child(rings).child(middle);
-
-        // kinds or the biggest files
+        let mid = Middle { label, big, sub };
+        let rings = draw((0.0, 0.0), move |cv, r| draw_rings(cv, r, &segs, &labels, hot, &mid));
         let tabs = border(Some(Fill::Solid(0xFF1E2228)), Some(0xFF333A43), 1.0, 8.0, Th::all(3.0))
+            .size(TABS_W, TABS_H)
             .left()
-            .m(14.0, 8.0, 0.0, 8.0)
+            .bottom()
+            .m(TABS_M, 0.0, 0.0, TABS_M)
             .child(
-                hstack()
-                    .child(Self::tab(ui, KINDS_TAB, !self.tab_big, "Kinds of files", "What kinds of files fill this folder"))
-                    .child(Self::tab(ui, BIG_TAB, self.tab_big, "Biggest files", "The biggest files anywhere in this folder")),
+                vstack()
+                    .child(Self::vtab(ui, KINDS_TAB, !self.tab_big, "Kinds of files", "What kinds of files fill this folder"))
+                    .child(Self::vtab(ui, BIG_TAB, self.tab_big, "Biggest files", "The biggest files anywhere in this folder").m(0.0, 2.0, 0.0, 0.0)),
             );
+        let ring_area = panel().id(RINGS).named("Rings").child(rings).child(tabs);
         let list = self.side_list(ui, t, center);
-        grid(&[], &[Len::Auto, Len::Auto, Len::Auto, Len::Star(1.0)])
-            .child(crumbs)
-            .child(ring_panel.row(1))
-            .child(tabs.row(2))
+        let rf = self.rings_share();
+        grid(&[], &[Len::Px(CAPTION), Len::Star(rf), Len::Px(SPLIT), Len::Star(1.0 - rf)])
+            .child(band)
+            .child(ring_area.row(1))
+            .child(divider(ui, SPLIT_RINGS, false).row(2))
             .child(panel().row(3).clip().child(list))
+    }
+
+    /// One of the switch's two choices, stacked: kinds of files / biggest files.
+    fn vtab(ui: &UiState, id: u32, on: bool, label: &str, tip: &str) -> El {
+        let hot = ui.is_hot(id);
+        let (bg, fg) = if on { (Some(Fill::Solid(0xFF333A44)), TEXT) } else { (hot.then_some(Fill::Solid(0xFF262B32)), if hot { TEXT2 } else { DIM }) };
+        border(bg, None, 0.0, 6.0, Th::hv(10.0, 0.0)).h(TAB_H).id(id).hand().tip(tip).child(text(label, sf(13.0, if on { SEMI } else { NORMAL }), fg).vcenter())
     }
 
     fn side_list(&mut self, ui: &UiState, t: &Tree, center: u32) -> El {
@@ -1671,41 +2203,111 @@ impl SizeupContent {
         if dist < r_in - 2.0 {
             return Some(None);
         }
-        let ring = ((dist - r_in) / rw).floor();
-        if ring < 0.0 || ring >= DEPTH as f64 {
-            return None;
-        }
+        let ring = (0..DEPTH).find(|&k| {
+            let (a, b) = ring_span(k, r_in, rw);
+            dist >= a && dist < b
+        })?;
         let angle = dx.atan2(-dy).to_degrees();
-        view::seg_at(&self.segs, ring as u8, angle).map(Some)
+        view::seg_at(&self.segs, ring, angle).map(Some)
     }
 
-    fn bar_press(&mut self, h: &mut Host, name: &str, y: f64, side: bool) {
-        let Some(e) = h.last.as_ref().and_then(|t| t.find(name)) else { return };
+    fn bar_press(&mut self, h: &mut Host, pane: Pane, y: f64) {
+        let Some(e) = h.last.as_ref().and_then(|t| t.find(pane.name())) else { return };
         let Some(t) = e.scroll_thumb() else { return };
         let grab = if y < t.y {
             let to = (e.scroll_offset() - e.extent.1).max(0.0);
-            self.set_top(side, to);
+            self.set_top(pane, to);
             None
         } else if y > t.b() {
             let to = (e.scroll_offset() + e.extent.1).min(e.scroll_max());
-            self.set_top(side, to);
+            self.set_top(pane, to);
             None
         } else {
             Some(y - t.y)
         };
-        if side {
-            self.side_grab = grab;
-        } else {
-            self.grab = grab;
-        }
+        *self.grab_of(pane) = grab;
         h.invalidate();
     }
 
-    fn set_top(&mut self, side: bool, v: f64) {
-        if side {
-            self.side_top = v;
+    fn set_top(&mut self, pane: Pane, v: f64) {
+        match pane {
+            Pane::List => self.top = v,
+            Pane::Side => self.side_top = v,
+            Pane::Places => self.places_top = v,
+            Pane::Page => self.page_top = v,
+        }
+    }
+
+    fn grab_of(&mut self, pane: Pane) -> &mut Option<f64> {
+        match pane {
+            Pane::List => &mut self.grab,
+            Pane::Side => &mut self.side_grab,
+            Pane::Places => &mut self.places_grab,
+            Pane::Page => &mut self.page_grab,
+        }
+    }
+
+    // ================= the layout =================
+
+    /// Where the window is while it is neither maximized nor minimized (kept for the next time it opens).
+    fn track_normal(&mut self, h: &Host) {
+        if crate::testhook::park() || !h.win.exists() || h.win.is_minimized() || h.win.is_maximized() {
+            return;
+        }
+        let r = h.win.rect();
+        if r.2 - r.0 > 100 && r.3 - r.1 > 100 {
+            self.normal = Some((r.0, r.1, r.2 - r.0, r.3 - r.1));
+        }
+    }
+
+    /// The layout is saved in a moment (a divider dragged, the window moved).
+    fn save_soon(&self, h: &Host) {
+        h.win.set_timer(T_SAVE, 1200);
+    }
+
+    /// The layout into the settings: the window opens as it was left.
+    fn save_layout(&mut self, h: &Host) {
+        self.track_normal(h);
+        let (rect, max) = if crate::testhook::park() {
+            let l = Layout::saved();
+            (l.rect, l.max)
         } else {
-            self.top = v;
+            (self.normal, if h.win.exists() && !h.win.is_minimized() { h.win.is_maximized() } else { self.is_max })
+        };
+        let l = Layout { rect, max, side: self.side_frac, rings: self.rings_frac, places: self.places_w, big: self.tab_big };
+        let text = l.text();
+        let mut s = Settings::current();
+        if s.trees_window.as_deref() != Some(text.as_str()) {
+            s.trees_window = Some(text);
+            s.save();
+        }
+    }
+
+    /// A divider dragged to (x, y): the panes beside it take their new sizes.
+    fn split_to(&mut self, h: &Host, id: u32, x: f64, y: f64) {
+        let (w, hh) = h.size;
+        match id {
+            SPLIT_SIDE => {
+                let inner = w - 2.0 - SPLIT;
+                if inner > 0.0 {
+                    let side = (w - 1.0) - (x - self.split_grab) - SPLIT;
+                    let (lo, hi) = (SIDE_MIN / inner, (1.0 - TREE_MIN / inner).max(SIDE_MIN / inner));
+                    self.side_frac = (side / inner).clamp(lo, hi);
+                }
+            }
+            SPLIT_RINGS => {
+                let body = hh - 2.0 - CAPTION - SPLIT;
+                if body > 0.0 {
+                    let top = h.last.as_ref().and_then(|t| t.find("Rings")).map(|e| e.rect.y).unwrap_or(1.0 + CAPTION);
+                    let rings = (y - self.split_grab) - top;
+                    let (lo, hi) = (RINGS_MIN / body, (1.0 - LIST_MIN / body).max(RINGS_MIN / body));
+                    self.rings_frac = (rings / body).clamp(lo, hi);
+                }
+            }
+            SPLIT_PLACES => {
+                self.places_w = ((x - self.split_grab) - 1.0).clamp(PLACES_MIN, PLACES_MAX);
+            }
+            _ => {}
         }
     }
 
@@ -1730,6 +2332,71 @@ impl SizeupContent {
             }
             "home" => {
                 self.home(h);
+                "ok".into()
+            }
+            "layout" => {
+                // the panes and the window as they are now (and as the settings keep them)
+                format!(
+                    "side={:.3} rings={:.3} places={:.0} big={} size={:.0}x{:.0} max={} normal={:?} title={} saved={}",
+                    self.side_share(),
+                    self.rings_share(),
+                    self.places_width(),
+                    self.tab_big as i32,
+                    self.win_size.0,
+                    self.win_size.1,
+                    self.is_max as i32,
+                    self.normal,
+                    self.title,
+                    Settings::current().trees_window.clone().unwrap_or_default()
+                )
+            }
+            "size" => {
+                // "size w h": the window's size in DIPs (a parked test window has no frame to drag)
+                let v: Vec<f64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if v.len() != 2 {
+                    return "size w h".into();
+                }
+                let s = h.scale();
+                h.win.resize((v[0] * s).round() as i32, (v[1] * s).round() as i32);
+                h.invalidate();
+                "ok".into()
+            }
+            "split" => {
+                // "split side|rings <share>", "split places <DIPs>": as a divider dragged there
+                let (which, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                let Ok(v) = v.trim().parse::<f64>() else { return "bad value".into() };
+                match which {
+                    "side" => self.side_frac = v,
+                    "rings" => self.rings_frac = v,
+                    "places" => self.places_w = v.clamp(PLACES_MIN, PLACES_MAX),
+                    _ => return "unknown divider".into(),
+                }
+                self.save_layout(h);
+                h.invalidate();
+                "ok".into()
+            }
+            "places" => self
+                .place_rows()
+                .iter()
+                .map(|r| match *r {
+                    PlaceRow::At(i) => {
+                        let p = &self.places[i];
+                        format!("{}{}{}", "  ".repeat(p.depth as usize), p.label, if p.open { "/" } else { "" })
+                    }
+                    PlaceRow::Looking(d) => format!("{}...", "  ".repeat(d as usize)),
+                })
+                .collect::<Vec<_>>()
+                .join("|"),
+            "place" | "placeopen" => {
+                // "place n": the n-th line of the places pane clicked (scanned); "placeopen n": its arrow
+                let n: usize = rest.trim().parse().unwrap_or(usize::MAX);
+                let Some(PlaceRow::At(i)) = self.place_rows().get(n).copied() else { return "no such place".into() };
+                if cmd == "place" {
+                    self.scan_place(h, i);
+                } else {
+                    self.toggle_place(h, i);
+                }
+                h.invalidate();
                 "ok".into()
             }
             "state" => {
@@ -1801,6 +2468,9 @@ impl SizeupContent {
                     "held" => HELD,
                     "admin" => ADMIN_READ,
                     "undo" => UNDO,
+                    "pick" => PICK,
+                    "max" => MAX,
+                    r if r.starts_with("crumb ") => CRUMB + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("drive ") => DRIVE + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("row ") => ROW + r[4..].parse::<u32>().unwrap_or(0),
                     _ => return "unknown".into(),
@@ -1921,45 +2591,252 @@ fn link_words(name: &str, l: Option<&LinkInfo>) -> (String, String) {
     (short, tip)
 }
 
-/// The rings' middle and size in a box: (center x, y, inner radius, ring width).
-fn ring_geo(r: Rect) -> (f64, f64, f64, f64) {
-    let size = (r.w.min(r.h) - 8.0).max(10.0);
-    let outer = size / 2.0;
-    let r_in = outer * 0.38;
-    (r.x + r.w / 2.0, r.y + r.h / 2.0, r_in, (outer - r_in) / DEPTH as f64)
+/// What the middle of the rings says: the folder (or the piece under the mouse), its size, a line under it.
+struct Middle {
+    label: String,
+    big: String,
+    sub: String,
 }
 
-fn draw_rings(cv: &mut crate::sys::gfx::Canvas, r: Rect, segs: &[Seg], hot: Option<usize>) {
+/// The rings' middle and size in their area: as big as the area allows, clear of the switch in its bottom left
+/// corner (moved right and up when the area is too narrow to keep it in the middle): (center x, y, inner radius,
+/// ring width).
+fn ring_geo(r: Rect) -> (f64, f64, f64, f64) {
+    let m = 8.0;
+    // the switch, with a little room around it
+    let tabs = Rect::new(r.x + TABS_M - 6.0, r.b() - TABS_M - TABS_H - 6.0, TABS_W + 12.0, TABS_H + 12.0);
+    let geo = |cx: f64, cy: f64, outer: f64| {
+        let r_in = outer * 0.34;
+        (cx, cy, r_in, (outer - r_in) / (DEPTH as f64 - 1.0 + INNER))
+    };
+    let (cx0, cy0) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let mut outer = ((r.w.min(r.h) - 2.0 * m) / 2.0).max(10.0);
+    while outer > 40.0 {
+        let (lo_x, hi_x) = (r.x + m + outer, r.r() - m - outer);
+        let (lo_y, hi_y) = (r.y + m + outer, r.b() - m - outer);
+        if lo_x <= hi_x && lo_y <= hi_y {
+            let (sx, sy) = (cx0.clamp(lo_x, hi_x), cy0.clamp(lo_y, hi_y));
+            for k in 0..=24 {
+                let f = k as f64 / 24.0;
+                let (cx, cy) = (sx + (hi_x - sx) * f, sy - (sy - lo_y) * f);
+                let (nx, ny) = (cx.clamp(tabs.x, tabs.r()), cy.clamp(tabs.y, tabs.b()));
+                if (nx - cx).hypot(ny - cy) >= outer {
+                    return geo(cx, cy, outer);
+                }
+            }
+        }
+        outer -= 2.0;
+    }
+    geo(cx0, cy0, outer.max(10.0))
+}
+
+/// The inner ring (the folder's own folders, what matters most) is this much wider than the rings around it.
+const INNER: f64 = 1.4;
+
+/// Ring `k`'s inner and outer radius (`rw`: an outer ring's width).
+fn ring_span(k: u8, r_in: f64, rw: f64) -> (f64, f64) {
+    if k == 0 {
+        (r_in, r_in + rw * INNER)
+    } else {
+        let a = r_in + rw * (INNER + (k - 1) as f64);
+        (a, a + rw)
+    }
+}
+
+/// How light a color is (0 dark .. 1 light).
+fn luma(c: u32) -> f64 {
+    let ch = |s: u32| ((c >> s) & 0xFF) as f64;
+    (ch(16) * 0.299 + ch(8) * 0.587 + ch(0) * 0.114) / 255.0
+}
+
+/// A name `w` x `h` written along a ring piece (radii `ri`..`ro`, `sweep` degrees), its middle on the piece's middle
+/// at radius `rm`, stays inside the piece.
+fn fits_along(ri: f64, ro: f64, rm: f64, sweep: f64, w: f64, h: f64) -> bool {
+    if rm - h / 2.0 < ri || (rm + h / 2.0).hypot(w / 2.0) > ro {
+        return false;
+    }
+    // the corners nearest the middle reach furthest round
+    let half = (w / 2.0).atan2(rm - h / 2.0).to_degrees();
+    sweep >= 359.99 || sweep / 2.0 - half >= 0.8
+}
+
+fn draw_rings(cv: &mut Canvas, r: Rect, segs: &[Seg], labels: &[String], hot: Option<usize>, mid: &Middle) {
     let (cx, cy, r_in, rw) = ring_geo(r);
     cv.ellipse(cx, cy, r_in - 3.0, r_in - 3.0, 0xFF1E232A);
     if segs.is_empty() {
-        cv.stroke_ellipse(cx, cy, r_in + rw / 2.0, TRACK, rw - 2.0);
-        return;
+        let (a, b) = ring_span(0, r_in, rw);
+        cv.stroke_ellipse(cx, cy, (a + b) / 2.0, TRACK, b - a - 2.0);
     }
+    let color_of = |i: usize, s: &Seg| if hot == Some(i) { view::mix(s.color, 0xFFFFFFFF, 0.35) } else { s.color };
     for (i, s) in segs.iter().enumerate() {
-        let mid = r_in + rw * (s.ring as f64 + 0.5);
-        let thick = rw - 2.0;
-        let color = if hot == Some(i) { view::mix(s.color, 0xFFFFFFFF, 0.35) } else { s.color };
+        let (a, b) = ring_span(s.ring, r_in, rw);
+        let mid_r = (a + b) / 2.0;
+        let thick = b - a - 2.0;
+        let color = color_of(i, s);
         let sweep = s.a1 - s.a0;
         if sweep >= 359.99 {
-            cv.stroke_ellipse(cx, cy, mid, color, thick);
+            cv.stroke_ellipse(cx, cy, mid_r, color, thick);
             continue;
         }
         // a gap of about a pixel and a half between pieces
-        let gap = (1.2 / mid).to_degrees().min(sweep * 0.25);
+        let gap = (1.2 / mid_r).to_degrees().min(sweep * 0.25);
         let a0 = (s.a0 + gap / 2.0 - 90.0).to_radians();
         let a1 = (s.a1 - gap / 2.0 - 90.0).to_radians();
         if a1 <= a0 {
             continue;
         }
         if let Some(g) = cv.path(|pb| {
-            pb.begin(cx + mid * a0.cos(), cy + mid * a0.sin(), false);
-            pb.arc(cx + mid * a1.cos(), cy + mid * a1.sin(), mid, (a1 - a0) > std::f64::consts::PI);
+            pb.begin(cx + mid_r * a0.cos(), cy + mid_r * a0.sin(), false);
+            pb.arc(cx + mid_r * a1.cos(), cy + mid_r * a1.sin(), mid_r, (a1 - a0) > std::f64::consts::PI);
             pb.end(false);
         }) {
             cv.stroke_path(&g, color, thick, Cap::Flat);
         }
     }
+    // the names along the pieces they fit in (the two inner rings), never upside down, dark on the light pieces; a
+    // name too long for its piece is shortened ("Windo…")
+    let wide = TextOpts { max_w: 10_000.0, ..Default::default() };
+    for (i, s) in segs.iter().enumerate() {
+        let Some(name) = labels.get(i).filter(|n| !n.is_empty()) else { continue };
+        let sweep = s.a1 - s.a0;
+        if sweep < 4.0 {
+            continue;
+        }
+        let (a, b) = ring_span(s.ring, r_in, rw);
+        let font: Font = sf(if b - a >= 34.0 { 12.0 } else { 11.0 }, SEMI);
+        let h = font.size + 2.0;
+        let rm = (a + b) / 2.0;
+        if b - a - 3.0 < h {
+            continue;
+        }
+        let ink = if luma(color_of(i, s)) > 0.55 { 0xFF14181D } else { 0xFFF5F7FA };
+        let chars: Vec<char> = name.chars().collect();
+        let n = chars.len();
+        let mut tries: Vec<String> = vec![name.clone()];
+        if n > 5 {
+            let step = ((n - 4) / 6).max(1);
+            let mut k = n - 1;
+            while k >= 4 {
+                tries.push(chars[..k].iter().collect::<String>().trim_end().to_string() + "…");
+                if k < 4 + step {
+                    break;
+                }
+                k -= step;
+            }
+        }
+        let mid = if sweep >= 359.99 { 0.0 } else { (s.a0 + s.a1) / 2.0 };
+        for name in tries {
+            let t = cv.g.text(&[(name.as_str(), font, ink)], &wide, cv.scale);
+            if fits_along(a + 1.0, b - 1.0, rm, sweep, t.w + 6.0, h) {
+                let turn = if mid > 90.0 && mid < 270.0 { mid - 180.0 } else { mid };
+                let rad = mid.to_radians();
+                cv.text_turned(&t, cx + rm * rad.sin(), cy - rm * rad.cos(), turn);
+                break;
+            }
+        }
+    }
+    // the middle
+    let max_w = (r_in * 2.0 - 18.0).max(40.0);
+    let opts = TextOpts { max_w, trim: true, ..Default::default() };
+    // the size as big as the hole allows, smaller rather than cut short in small rings
+    let wide = TextOpts { max_w: 10_000.0, ..Default::default() };
+    let mut size = (r_in * 0.25).clamp(19.0, 30.0);
+    let big = loop {
+        let t = cv.g.text(&[(mid.big.as_str(), display(size, SEMI), TEXT)], &wide, cv.scale);
+        if t.w <= max_w || size <= 13.0 {
+            break if t.w <= max_w { t } else { cv.g.text(&[(mid.big.as_str(), display(size, SEMI), TEXT)], &opts, cv.scale) };
+        }
+        size -= 1.0;
+    };
+    let lines = [
+        cv.g.text(&[(mid.label.as_str(), sf(12.5, SEMI), TEXT2)], &opts, cv.scale),
+        big,
+        cv.g.text(&[(mid.sub.as_str(), sf(11.5, NORMAL), DIM)], &opts, cv.scale),
+    ];
+    let total: f64 = lines.iter().map(|t| t.h).sum::<f64>() + 2.0;
+    let mut y = cy - total / 2.0;
+    for (k, t) in lines.iter().enumerate() {
+        cv.text(t, cx - t.w.min(max_w) / 2.0, y);
+        y += t.h + if k == 0 { 1.0 } else { 0.0 };
+    }
+}
+
+/// A divider between two panes: a line, with a grip while the mouse is on it. Dragged, it sizes them; a double click
+/// puts them back as they were at first.
+fn divider(ui: &UiState, id: u32, upright: bool) -> El {
+    let on = ui.is_hot(id) || ui.pressed == id;
+    draw((0.0, 0.0), move |cv, r| {
+        let c = if on { 0xFF4A5462 } else { SEP };
+        if upright {
+            let x = (r.x + r.w / 2.0 - 0.5).round();
+            cv.fill(Rect::new(x, r.y, 1.0, r.h), c);
+            if on {
+                cv.fill_round(Rect::new(x - 1.5, r.y + r.h / 2.0 - 18.0, 4.0, 36.0), 2.0, ACCENT_TEXT);
+            }
+        } else {
+            let y = (r.y + r.h / 2.0 - 0.5).round();
+            cv.fill(Rect::new(r.x, y, r.w, 1.0), c);
+            if on {
+                cv.fill_round(Rect::new(r.x + r.w / 2.0 - 18.0, y - 1.5, 36.0, 4.0), 2.0, ACCENT_TEXT);
+            }
+        }
+    })
+    .id(id)
+    .cursor(if upright { Cursor::SizeWE } else { Cursor::SizeNS })
+    .tip("Drag to size the panes. Double-click: back as they were at first.")
+}
+
+/// A place's folders for the places pane (name, path, hidden), A to Z: what Explorer shows (folders Windows keeps
+/// hidden as its own, hidden and system both, left out).
+fn folders_in(path: &WString) -> Vec<(String, WString, bool)> {
+    const DIRECTORY: u32 = 0x10;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    let Ok(list) = crate::sys::find_first(&crate::engine::paths::combine(path, &WString::from("*"))) else { return Vec::new() };
+    let mut out: Vec<(String, WString, bool)> = Vec::new();
+    for e in list {
+        if e.attributes & DIRECTORY == 0 || e.attributes & (HIDDEN | SYSTEM) == HIDDEN | SYSTEM {
+            continue;
+        }
+        let name = e.name.to_string_lossy();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let full = crate::engine::paths::combine(path, &e.name);
+        out.push((name, full, e.attributes & HIDDEN != 0));
+    }
+    out.sort_by(|a, b| view::cmp_names(&a.0.encode_utf16().collect::<Vec<u16>>(), &b.0.encode_utf16().collect::<Vec<u16>>()));
+    out
+}
+
+/// The user's own folders the places pane offers, as Explorer names them (those that are missing left out).
+fn known_now() -> Vec<Known> {
+    use crate::sys::Folder;
+    let list: [(Folder, &str, &'static str, u32, bool); 8] = [
+        (Folder::Desktop, "Desktop", "\u{E7F4}", 0xFF5AC8FA, true),
+        (Folder::Downloads, "Downloads", "\u{E896}", 0xFF4CC38A, false),
+        (Folder::Documents, "Documents", "\u{E8A5}", 0xFFAEB6C2, false),
+        (Folder::Pictures, "Pictures", "\u{E91B}", 0xFF6FD6C6, false),
+        (Folder::Music, "Music", "\u{E8D6}", 0xFFF29A5A, false),
+        (Folder::Videos, "Videos", "\u{E714}", 0xFFC4A7FF, false),
+        (Folder::Profile, "", "\u{E77B}", 0xFFAEB6C2, true),
+        (Folder::Users, "Users", "\u{E716}", 0xFFAEB6C2, false),
+    ];
+    let mut out = Vec::new();
+    for (f, label, glyph, color, gap) in list {
+        let path = crate::sys::known_folder(f);
+        if path.is_empty() || !std::path::Path::new(&path.to_os()).is_dir() {
+            continue;
+        }
+        // the user's own folder: its own name
+        let label = if label.is_empty() { path.to_string_lossy().trim_end_matches('\\').rsplit('\\').next().unwrap_or("").to_string() } else { label.to_string() };
+        out.push(Known { label, path, glyph, color, gap });
+    }
+    // a gap goes on the first of a group that is there
+    if let Some(k) = out.first_mut() {
+        k.gap = true;
+    }
+    out
 }
 
 /// The drives the start page offers: every drive with something in it, the fixed ones first.
@@ -1999,13 +2876,12 @@ fn drives_now() -> Vec<DriveCard> {
 
 impl Content for SizeupContent {
     fn build(&mut self, ui: &UiState) -> El {
-        let title = self.title_bar(ui);
+        // each page has its title bar in its panes (the places pane and the rings' side run top to bottom)
         let body = match self.scan.clone() {
             None => self.start_page(ui),
             Some(s) => self.results(ui, &s),
         };
-        let root = grid(&[], &[Len::Px(46.0), Len::Star(1.0)]).child(title).child(body.row(1));
-        border(Some(window_bg()), Some(WIN_BORDER), 1.0, 0.0, Th::default()).child(root)
+        border(Some(window_bg()), Some(WIN_BORDER), 1.0, 0.0, Th::default()).child(body)
     }
 
     fn click(&mut self, h: &mut Host, id: u32) {
@@ -2038,6 +2914,25 @@ impl Content for SizeupContent {
             KINDS_TAB | BIG_TAB => {
                 self.tab_big = id == BIG_TAB;
                 self.side_top = 0.0;
+                self.save_soon(h);
+            }
+            _ if (CRUMB..CRUMB + 200).contains(&id) => {
+                // a part of the path above the rings: that folder goes in the middle
+                if let Some(s) = self.scan.clone() {
+                    let t = lock(&s.tree);
+                    let mut chain: Vec<u32> = t.ancestors(self.center(&t)).collect();
+                    chain.reverse();
+                    if let Some(&d) = chain.get((id - CRUMB) as usize) {
+                        self.reveal_item(&t, Item::Dir(d));
+                    }
+                }
+            }
+            _ if (PLACE..ROW).contains(&id) => {
+                // a place: scanned (unless the press opened or closed it)
+                if !std::mem::take(&mut self.place_arrow) {
+                    self.scan_place(h, (id - PLACE) as usize);
+                    self.started = Some(Instant::now());
+                }
             }
             COL_NAME | COL_SIZE | COL_FILES | COL_MOD => {
                 let by = match id {
@@ -2078,9 +2973,31 @@ impl Content for SizeupContent {
     }
 
     fn press(&mut self, h: &mut Host, id: u32, x: f64, y: f64) {
+        // the second press of a double click on a place lands on the scan it started: left alone
+        if self.started.take().is_some_and(|t| t.elapsed().as_millis() < 600) && self.scan.is_some() {
+            return;
+        }
         match id {
-            BAR => self.bar_press(h, "List", y, false),
-            SIDE_BAR => self.bar_press(h, "Side", y, true),
+            BAR => self.bar_press(h, Pane::List, y),
+            SIDE_BAR => self.bar_press(h, Pane::Side, y),
+            PLACES_BAR => self.bar_press(h, Pane::Places, y),
+            PAGE_BAR => self.bar_press(h, Pane::Page, y),
+            SPLIT_SIDE | SPLIT_PLACES => self.split_grab = h.rect_of(id).map(|r| x - r.x).unwrap_or(0.0),
+            SPLIT_RINGS => self.split_grab = h.rect_of(id).map(|r| y - r.y).unwrap_or(0.0),
+            _ if (PLACE..ROW).contains(&id) => {
+                let i = (id - PLACE) as usize;
+                let on_arrow = match (self.places.get(i), h.rect_of(id)) {
+                    (Some(p), Some(rc)) => {
+                        let x0 = rc.x + 4.0 + p.depth as f64 * PLACE_INDENT;
+                        Self::can_open(p) && x >= x0 - 3.0 && x < x0 + 19.0
+                    }
+                    _ => false,
+                };
+                self.place_arrow = on_arrow;
+                if on_arrow {
+                    self.toggle_place(h, i);
+                }
+            }
             RINGS => {
                 let Some(hit) = self.ring_at(h, x, y) else { return };
                 let s = self.scan.clone();
@@ -2134,7 +3051,15 @@ impl Content for SizeupContent {
     }
 
     fn double_click(&mut self, h: &mut Host, id: u32, x: f64, _y: f64) {
-        if id >= ROW {
+        if matches!(id, SPLIT_SIDE | SPLIT_RINGS | SPLIT_PLACES) {
+            // a divider: back as at first
+            match id {
+                SPLIT_SIDE => self.side_frac = Layout::DEFAULT.side,
+                SPLIT_RINGS => self.rings_frac = Layout::DEFAULT.rings,
+                _ => self.places_w = Layout::DEFAULT.places,
+            }
+            self.save_soon(h);
+        } else if id >= ROW {
             let Some(r) = self.rows.get((id - ROW) as usize).copied() else { return };
             match r.item {
                 Item::Dir(d) => {
@@ -2156,17 +3081,25 @@ impl Content for SizeupContent {
         h.invalidate();
     }
 
-    fn drag(&mut self, h: &mut Host, id: u32, _x: f64, y: f64) {
-        let (name, side, grab) = match id {
-            BAR => ("List", false, self.grab),
-            SIDE_BAR => ("Side", true, self.side_grab),
+    fn drag(&mut self, h: &mut Host, id: u32, x: f64, y: f64) {
+        if matches!(id, SPLIT_SIDE | SPLIT_RINGS | SPLIT_PLACES) {
+            self.split_to(h, id, x, y);
+            self.save_soon(h);
+            h.invalidate();
+            return;
+        }
+        let pane = match id {
+            BAR => Pane::List,
+            SIDE_BAR => Pane::Side,
+            PLACES_BAR => Pane::Places,
+            PAGE_BAR => Pane::Page,
             _ => return,
         };
-        let Some(g) = grab else { return };
-        let Some(e) = h.last.as_ref().and_then(|t| t.find(name)) else { return };
+        let Some(g) = *self.grab_of(pane) else { return };
+        let Some(e) = h.last.as_ref().and_then(|t| t.find(pane.name())) else { return };
         let to = e.scroll_for_thumb(y - g);
         if (to - e.scroll_offset()).abs() > 0.01 {
-            self.set_top(side, to);
+            self.set_top(pane, to);
             h.invalidate();
         }
     }
@@ -2190,11 +3123,11 @@ impl Content for SizeupContent {
     }
 
     fn wheel(&mut self, h: &mut Host, delta: i32, x: f64, y: f64) {
-        let side = h.last.as_ref().and_then(|t| t.find("Side")).is_some_and(|e| e.rect.contains(x, y));
-        let name = if side { "Side" } else { "List" };
-        let Some(e) = h.last.as_ref().and_then(|t| t.find(name)) else { return };
+        let over = |p: Pane| h.last.as_ref().and_then(|t| t.find(p.name())).is_some_and(|e| e.rect.contains(x, y));
+        let pane = [Pane::Side, Pane::Places, Pane::Page].into_iter().find(|&p| over(p)).unwrap_or(Pane::List);
+        let Some(e) = h.last.as_ref().and_then(|t| t.find(pane.name())) else { return };
         let to = (e.scroll_offset() - delta as f64 / 120.0 * 3.0 * RH).clamp(0.0, e.scroll_max());
-        self.set_top(side, to);
+        self.set_top(pane, to);
         h.invalidate();
     }
 
@@ -2324,6 +3257,7 @@ impl Content for SizeupContent {
                 }
                 self.held_tick(h);
                 self.admin_tick(h);
+                self.sync_title(h);
                 if self.scan.as_ref().is_none_or(|s| s.done()) && self.deleting.is_none() && self.held.as_ref().is_none_or(|x| x.holders.is_some() && x.run.is_none()) && self.admin_run.is_none() {
                     h.win.kill_timer(T_TICK);
                 }
@@ -2334,6 +3268,10 @@ impl Content for SizeupContent {
                 if self.scan.is_none() {
                     self.look_at_drives(h);
                 }
+            }
+            T_SAVE => {
+                h.win.kill_timer(T_SAVE);
+                self.save_layout(h);
             }
             _ => {}
         }
@@ -2347,9 +3285,27 @@ impl Content for SizeupContent {
     }
 
     fn state(&mut self, h: &mut Host, st: u32) {
+        const SIZE_RESTORED: u32 = 0;
+        const SIZE_MINIMIZED: u32 = 1;
         const SIZE_MAXIMIZED: u32 = 2;
-        self.is_max = st == SIZE_MAXIMIZED;
+        if st != SIZE_MINIMIZED {
+            self.is_max = st == SIZE_MAXIMIZED;
+        }
+        if st == SIZE_RESTORED {
+            self.track_normal(h);
+        }
         h.invalidate();
+    }
+
+    fn moved(&mut self, h: &mut Host) {
+        self.track_normal(h);
+    }
+
+    fn size_move(&mut self, h: &mut Host, ev: win::Ev) {
+        if matches!(ev, win::Ev::ExitSizeMove) {
+            self.track_normal(h);
+            self.save_soon(h);
+        }
     }
 
     fn after_paint(&mut self, h: &Host) {
@@ -2368,13 +3324,20 @@ impl Content for SizeupContent {
                 self.side_h = vh;
             }
         }
+        // a new size: the panes' shares are kept inside it
+        if (h.size.0 - self.win_size.0).abs() > 0.5 || (h.size.1 - self.win_size.1).abs() > 0.5 {
+            self.win_size = h.size;
+            again = true;
+        }
+        self.sync_title(h);
         // the window grew: rows that weren't built show at the next paint
         if again {
             h.invalidate();
         }
     }
 
-    fn closed(&mut self, _h: &mut Host) {
+    fn closed(&mut self, h: &mut Host) {
+        self.save_layout(h);
         if let Some(s) = self.scan.take() {
             s.cancel();
         }
@@ -2390,33 +3353,56 @@ pub fn create(roots: Option<Vec<WString>>) -> Option<Rc<RefCell<SizeupWindow>>> 
     crate::sizeup::table::warm_up();
     let park = crate::testhook::park();
     let spec = Spec { title: "Choppy".into(), resizable: true, minimize: true, maximize: true, taskbar: !park, ..Default::default() };
-    let w = Window::create(&g, &spec, Sizing::Free(false), 46.0, SizeupContent::new())?;
+    let w = Window::create(&g, &spec, Sizing::Free(false), CAPTION, SizeupContent::new())?;
     {
         let mut m = w.borrow_mut();
         let Window { host, c } = &mut *m;
         host.resize = 6.0;
         c.icon = host.g.icon_image(crate::ui::ICO, (20.0 * crate::ui::icon_scale()).round() as u32);
-        let (cx, cy) = if park { (0, 0) } else { win::cursor_screen() };
-        let (wa, dpi) = win::work_area_at(cx, cy);
-        host.dpi = dpi;
-        let s = dpi as f64 / 96.0;
-        let (aw, ah) = (wa.2 - wa.0, wa.3 - wa.1);
-        let pw = ((1220.0 * s) as i32).min(aw * 94 / 100);
-        let ph = ((780.0 * s) as i32).min(ah * 92 / 100);
-        let (x, y) = if park { (-32000, 0) } else { (wa.0 + (aw - pw) / 2, wa.1 + (ah - ph) / 2) };
+        // where it was left (kept on a screen that is there now), else in the middle of the screen with the mouse
+        let saved = Layout::saved();
+        let (x, y, pw, ph, s) = match saved.rect.filter(|_| !park) {
+            Some((rx, ry, rw, rh)) => {
+                let (wa, dpi) = win::work_area_at(rx + rw / 2, ry + rh / 2);
+                host.dpi = dpi;
+                let (pw, ph) = (rw.min(wa.2 - wa.0), rh.min(wa.3 - wa.1));
+                (rx.clamp(wa.0, wa.2 - pw), ry.clamp(wa.1, wa.3 - ph), pw, ph, dpi as f64 / 96.0)
+            }
+            None => {
+                let (cx, cy) = if park { (0, 0) } else { win::cursor_screen() };
+                let (wa, dpi) = win::work_area_at(cx, cy);
+                host.dpi = dpi;
+                let s = dpi as f64 / 96.0;
+                let (aw, ah) = (wa.2 - wa.0, wa.3 - wa.1);
+                let pw = ((1280.0 * s) as i32).min(aw * 94 / 100);
+                let ph = ((800.0 * s) as i32).min(ah * 92 / 100);
+                let (x, y) = if park { (-32000, 0) } else { (wa.0 + (aw - pw) / 2, wa.1 + (ah - ph) / 2) };
+                (x, y, pw, ph, s)
+            }
+        };
         host.win.set_pos(x, y, pw, ph);
+        if !park {
+            c.normal = Some((x, y, pw, ph));
+        }
         let d = host.win.dpi();
         if d != host.dpi && !park {
             host.dpi = d;
             host.win.set_icons();
         }
         host.win.set_min_track((900.0 * s) as i32, (560.0 * s) as i32);
+        let (cw, ch) = host.win.client_size();
+        c.win_size = (cw as f64 / host.scale(), ch as f64 / host.scale());
         match roots {
             Some(r) if !r.is_empty() => c.start(host, r),
             _ => c.look_at_drives(host),
         }
         host.paint(c);
-        host.win.show_drawn(!park);
+        if saved.max && !park {
+            c.is_max = true;
+            host.win.show_drawn_max();
+        } else {
+            host.win.show_drawn(!park);
+        }
     }
     Some(w)
 }

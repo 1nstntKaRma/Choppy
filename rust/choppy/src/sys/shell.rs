@@ -9,7 +9,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_ProgramFiles, FOLDERID_PublicDesktop, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_System, IFolderView, IPersistFolder2,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramFiles,
+    FOLDERID_PublicDesktop, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_System, FOLDERID_UserProfiles, FOLDERID_Videos, IFolderView,
+    IPersistFolder2,
     IShellBrowser, IShellWindows, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLAGS, SHChangeNotify,
     SHGetKnownFolderPath, SHGetNameFromIDList, SHUpdateImageW, SIGDN_FILESYSPATH, ShellWindows, Shell_GetCachedImageIndexW,
 };
@@ -175,10 +177,27 @@ pub enum Folder {
     AppData,
     System,
     ProgramFiles,
+    // Chopping Trees' places
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    /// the user's own folder (C:\Users\name)
+    Profile,
+    /// every user's folder (C:\Users)
+    Users,
 }
 
 pub fn known_folder(f: Folder) -> WString {
     let id = match f {
+        Folder::Documents => &FOLDERID_Documents,
+        Folder::Downloads => &FOLDERID_Downloads,
+        Folder::Pictures => &FOLDERID_Pictures,
+        Folder::Music => &FOLDERID_Music,
+        Folder::Videos => &FOLDERID_Videos,
+        Folder::Profile => &FOLDERID_Profile,
+        Folder::Users => &FOLDERID_UserProfiles,
         Folder::Desktop => &FOLDERID_Desktop,
         Folder::PublicDesktop => &FOLDERID_PublicDesktop,
         Folder::Programs => &FOLDERID_Programs,

@@ -84,6 +84,9 @@ pub enum Cursor {
     Arrow,
     Hand,
     IBeam,
+    /// a bar dragged left and right / up and down (Chopping Trees' panes)
+    SizeWE,
+    SizeNS,
 }
 
 /// Where the window can be dragged and resized, and which cursor goes where (pixels). Set after each layout.
@@ -339,6 +342,17 @@ impl Win {
             let cloak: i32 = 1;
             let _ = DwmSetWindowAttribute(self.0, DWMWA_CLOAK, &cloak as *const _ as _, 4);
             self.show(activate);
+            let _ = UpdateWindow(self.0);
+            let cloak: i32 = 0;
+            let _ = DwmSetWindowAttribute(self.0, DWMWA_CLOAK, &cloak as *const _ as _, 4);
+        }
+    }
+    /// `show_drawn`, maximized (a window closed maximized opens that way, with no frame at its old size first).
+    pub fn show_drawn_max(&self) {
+        unsafe {
+            let cloak: i32 = 1;
+            let _ = DwmSetWindowAttribute(self.0, DWMWA_CLOAK, &cloak as *const _ as _, 4);
+            let _ = ShowWindow(self.0, SW_SHOWMAXIMIZED);
             let _ = UpdateWindow(self.0);
             let cloak: i32 = 0;
             let _ = DwmSetWindowAttribute(self.0, DWMWA_CLOAK, &cloak as *const _ as _, 4);
@@ -705,6 +719,8 @@ extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let id = match cur {
                     Cursor::Hand => IDC_HAND,
                     Cursor::IBeam => IDC_IBEAM,
+                    Cursor::SizeWE => IDC_SIZEWE,
+                    Cursor::SizeNS => IDC_SIZENS,
                     Cursor::Arrow => IDC_ARROW,
                 };
                 SetCursor(LoadCursorW(None, id).ok());

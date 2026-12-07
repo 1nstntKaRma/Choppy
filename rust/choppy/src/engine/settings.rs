@@ -61,6 +61,7 @@ pub struct Settings {
     pub update_every_days: i32,             // UpdateWhen::Every: when the last check is this many days old
     pub update_checked: i64,                // the last check that got an answer (UTC FILETIME, 0 = never)
     pub update_latest: Option<String>,      // the latest release it saw ("v2.02")
+    pub trees_window: Option<String>,       // Chopping Trees: where its window was and how its panes were split (2.52)
 }
 
 /// When Choppy looks for a newer version.
@@ -113,6 +114,7 @@ impl Default for Settings {
             update_every_days: 7,
             update_checked: 0,
             update_latest: None,
+            trees_window: None,
         }
     }
 }
@@ -230,6 +232,9 @@ impl Settings {
         if let Some(v) = d.get("UpdateLatest").filter(|v| !v.is_empty()) {
             s.update_latest = Some(v.to_string());
         }
+        if let Some(v) = d.get("TreesWindow").filter(|v| !v.is_empty()) {
+            s.trees_window = Some(v.to_string());
+        }
         let layout = d.get("SettingsVersion").and_then(netfmt::parse_int);
         if layout.is_none_or(|l| l < LAYOUT) {
             // from an older version (or none yet): the defaults, once; from now on they stay as they are set
@@ -248,7 +253,7 @@ impl Settings {
     }
 
     pub(crate) fn save_to(&self, key: &str) {
-        let d: Vec<(&str, String)> = vec![
+        let mut d: Vec<(&str, String)> = vec![
             ("VerifyCopies", if self.verify_copies { "1" } else { "0" }.into()),
             ("Policy", self.policy.name().into()),
             ("SpeedLimitMbps", netfmt::g(self.speed_limit_mbps)),
@@ -269,6 +274,9 @@ impl Settings {
             ("UpdateLatest", self.update_latest.clone().unwrap_or_default()),
             ("SettingsVersion", LAYOUT.to_string()),
         ];
+        if let Some(t) = &self.trees_window {
+            d.push(("TreesWindow", t.clone()));
+        }
         let _ = write(key, &d);
     }
 }
