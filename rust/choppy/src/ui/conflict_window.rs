@@ -132,7 +132,18 @@ impl ConflictContent {
 
     fn done(&mut self, h: &mut Host, p: ConflictPolicy) {
         self.answer = Some(ConflictAnswer { choice: p, apply_to_all: self.apply_all, cancel_job: false });
+        self.release();
         h.close();
+    }
+
+    /// The windows it disabled are enabled again BEFORE it goes: Windows hands the focus to the owner as it closes
+    /// only while the owner is enabled - else to another program's window, and Choppy drops behind it.
+    fn release(&mut self) {
+        for w in self.disabled.drain(..) {
+            if w.exists() {
+                w.enable(true);
+            }
+        }
     }
 
     fn compare_click(&mut self, h: &mut Host) {
@@ -382,11 +393,8 @@ impl Content for ConflictContent {
 
     fn closed(&mut self, _h: &mut Host) {
         self.closed.store(true, SeqCst);
-        for w in self.disabled.drain(..) {
-            if w.exists() {
-                w.enable(true);
-            }
-        }
+        // closed some other way: nothing to wait for any more
+        self.release();
         let a = self.answer.unwrap_or(ConflictAnswer { choice: ConflictPolicy::Skip, apply_to_all: false, cancel_job: false });
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(a);

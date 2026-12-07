@@ -57,7 +57,18 @@ impl DialogContent {
     /// The answer (1 primary, 2 secondary, 0 closed) and close; the test hook's "dialog n" too.
     pub fn answer(&mut self, h: &mut Host, r: i32) {
         self.result = r;
+        self.release();
         h.close();
+    }
+
+    /// The windows it disabled are enabled again BEFORE it goes: Windows hands the focus to the owner as the dialog
+    /// closes only while the owner is enabled - else to another program's window, and Choppy drops behind it.
+    fn release(&mut self) {
+        for w in self.disabled.drain(..) {
+            if w.exists() {
+                w.enable(true);
+            }
+        }
     }
 }
 
@@ -124,12 +135,15 @@ impl Content for DialogContent {
         }
     }
 
+    /// Alt+F4: closes with no answer, the owner enabled first (as `answer`).
+    fn closing(&mut self, _h: &mut Host) -> bool {
+        self.release();
+        false
+    }
+
     fn closed(&mut self, _h: &mut Host) {
-        for w in self.disabled.drain(..) {
-            if w.exists() {
-                w.enable(true);
-            }
-        }
+        // closed some other way (the owner went first): nothing to wait for any more
+        self.release();
         if let Some(d) = self.done.take() {
             let r = self.result;
             // after the window is gone (the owner gets the focus back first)
