@@ -117,6 +117,7 @@ unsafe extern "system" {
     fn NtSetSecurityObject(h: isize, info: u32, sd: *const c_void) -> Status;
     fn NtQuerySystemInformation(class: i32, buf: *mut c_void, len: u32, need: *mut u32) -> Status;
     fn NtQueryObject(h: isize, class: i32, buf: *mut c_void, len: u32, need: *mut u32) -> Status;
+    fn NtFsControlFile(h: isize, ev: isize, apc: *const c_void, ctx: *const c_void, io: *mut IoStatusBlock, code: u32, inb: *const c_void, in_len: u32, outb: *mut c_void, out_len: u32) -> Status;
     fn RtlNtStatusToDosError(st: Status) -> u32;
 }
 
@@ -137,6 +138,7 @@ unsafe extern "system" {
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn LocalFree(h: *mut c_void) -> *mut c_void;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
+    fn CreateEventW(sa: *const c_void, manual: i32, initial: i32, name: *const u16) -> isize;
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]
@@ -183,6 +185,136 @@ impl NtEntry {
 
 pub fn is_link(attrs: u32, tag: u32) -> bool {
     attrs & A_REPARSE != 0 && tag & 0x2000_0000 != 0
+}
+
+/// A link itself (a junction, a folder symbolic link, a mount point): what it is and where it leads.
+#[derive(Clone, Debug)]
+pub struct LinkInfo {
+    pub attrs: u32,
+    /// "C:\ProgramData"; a mount point: its drive ("E:\"), or "a drive without a letter"; None: it couldn't be read
+    pub target: Option<String>,
+}
+
+impl LinkInfo {
+    /// One of Windows' own links ("C:\Users\All Users" to C:\ProgramData, "Default User", "My Documents",
+    /// "Application Data"...): Windows makes them hidden and system, and programs still find their files through them.
+    pub fn windows_own(&self) -> bool {
+        self.attrs & (A_HIDDEN | A_SYSTEM) == A_HIDDEN | A_SYSTEM
+    }
+}
+
+/// Reads the link at `path` itself, never what it leads to. None: it isn't there, or it isn't a link. Opened without
+/// SYNCHRONIZE: Windows' own links deny that to everyone, so programs that open them as folders can't list through
+/// them.
+pub fn link_info(path: &str) -> Option<LinkInfo> {
+    let h = open_path(path, READ_ATTR, O_BACKUP | O_REPARSE).ok()?;
+    // FILE_ATTRIBUTE_TAG_INFORMATION: its attributes and its reparse tag
+    let mut info = [0u32; 2];
+    let mut io = [0usize; 2];
+    let st = unsafe { NtQueryInformationFile(HANDLE(h.0 as *mut c_void), &mut io, info.as_mut_ptr() as *mut c_void, 8, 35) };
+    if st < 0 || !is_link(info[0], info[1]) {
+        return None;
+    }
+    let target = reparse_data(&h).and_then(|b| link_target(&b, path));
+    Some(LinkInfo { attrs: info[0], target })
+}
+
+/// The reparse data of an open link (FSCTL_GET_REPARSE_POINT).
+fn reparse_data(h: &NtHandle) -> Option<Vec<u8>> {
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const PENDING: Status = 0x103;
+    const MAX: usize = 16 * 1024;
+    // the handle isn't synchronous (no SYNCHRONIZE): an event tells when the answer is there
+    let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if ev == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; MAX / 8];
+    let mut io = IoStatusBlock { status: 0, info: 0 };
+    let mut st = unsafe {
+        NtFsControlFile(h.0, ev, std::ptr::null(), std::ptr::null(), &mut io, FSCTL_GET_REPARSE_POINT, std::ptr::null(), 0, buf.as_mut_ptr() as *mut c_void, MAX as u32)
+    };
+    if st == PENDING {
+        // until it is answered: the buffer must outlive the call
+        unsafe { WaitForSingleObject(ev, u32::MAX) };
+        st = io.status as Status;
+    }
+    unsafe { CloseHandle(ev) };
+    if st < 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, io.info.min(MAX)) };
+    Some(bytes.to_vec())
+}
+
+/// Where a link's reparse data (REPARSE_DATA_BUFFER) leads, as a path to show. `link` = the link's own path (a
+/// relative symbolic link leads from its folder).
+pub fn link_target(b: &[u8], link: &str) -> Option<String> {
+    let u32_at = |at: usize| b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let u16_at = |at: usize| b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
+    // a junction / mount point, or a symbolic link (its flags: 1 = relative); the names follow
+    let (base, relative) = match u32_at(0)? {
+        0xA000_0003 => (16, false),
+        0xA000_000C => (20, u32_at(16)? & 1 != 0),
+        _ => return None,
+    };
+    let name = |off: usize, len: usize| -> Option<String> {
+        let s = b.get(base + off..base + off + len)?;
+        let w: Vec<u16> = s.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        Some(String::from_utf16_lossy(&w))
+    };
+    let sub = name(u16_at(8)?, u16_at(10)?)?;
+    let print = name(u16_at(12)?, u16_at(14)?)?;
+    let t = if print.is_empty() { sub } else { print };
+    if t.is_empty() {
+        return None;
+    }
+    if relative {
+        let link = link.strip_prefix(r"\\?\").unwrap_or(link);
+        let joined = if t.starts_with('\\') {
+            // "\x": from the root of the link's own drive
+            format!("{}{t}", link.get(..2)?)
+        } else {
+            format!(r"{}\{t}", link.trim_end_matches('\\').rsplit_once('\\').map(|(p, _)| p)?)
+        };
+        // ".." and "." worked out, as Windows does when it follows the link (never above the drive or the share)
+        let (prefix, rest, keep) = match joined.strip_prefix(r"\\") {
+            Some(r) => (r"\\", r, 2),
+            None => ("", joined.as_str(), 1),
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in rest.split('\\') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.len() > keep {
+                        parts.pop();
+                    }
+                }
+                p => parts.push(p),
+            }
+        }
+        let s = format!("{prefix}{}", parts.join(r"\"));
+        return Some(if s.len() == 2 && s.ends_with(':') { s + r"\" } else { s });
+    }
+    let t = if let Some(r) = t.strip_prefix(r"\??\UNC\") {
+        format!(r"\\{r}")
+    } else if let Some(r) = t.strip_prefix(r"\??\").or_else(|| t.strip_prefix(r"\\?\")) {
+        r.to_string()
+    } else {
+        t
+    };
+    // a mount point of a whole drive: "Volume{...}\"
+    if t.starts_with("Volume{") {
+        let vol = format!(r"\\?\{}", if t.ends_with('\\') { t.clone() } else { format!(r"{t}\") });
+        return Some(letter_of(&vol).unwrap_or_else(|| "a drive without a letter".into()));
+    }
+    let keep = if t.len() == 3 && t.as_bytes()[1] == b':' { 3 } else { 1 };
+    let mut t = t;
+    while t.len() > keep && t.ends_with('\\') {
+        t.pop();
+    }
+    Some(t)
 }
 
 /// Already gone (deleted meanwhile, or never there).
@@ -742,6 +874,76 @@ mod tests {
         assert_eq!(nt_path(r"\\srv\share\x"), r"\??\UNC\srv\share\x");
         assert_eq!(nt_path(r"\\?\UNC\srv\share"), r"\??\UNC\srv\share");
         assert!(critical("csrss.exe") && critical("svchost") && !critical("notepad.exe"));
+    }
+
+    /// REPARSE_DATA_BUFFER: tag, its names (substitute, print) and, for a symbolic link, its flags.
+    fn reparse(tag: u32, sub: &str, print: &str, flags: Option<u32>) -> Vec<u8> {
+        let (s, p): (Vec<u16>, Vec<u16>) = (sub.encode_utf16().collect(), print.encode_utf16().collect());
+        let mut names: Vec<u8> = Vec::new();
+        for u in s.iter().chain([0u16].iter()).chain(p.iter()).chain([0u16].iter()) {
+            names.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for v in [0, s.len() * 2, s.len() * 2 + 2, p.len() * 2] {
+            b.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+        if let Some(f) = flags {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        b.extend_from_slice(&names);
+        b
+    }
+
+    #[test]
+    fn link_targets() {
+        let junction = 0xA000_0003;
+        let symlink = 0xA000_000C;
+        let t = |b: Vec<u8>, link: &str| link_target(&b, link);
+        assert_eq!(t(reparse(junction, r"\??\C:\Users\Default", "", None), r"C:\Users\Default User").as_deref(), Some(r"C:\Users\Default"));
+        assert_eq!(t(reparse(symlink, r"\??\C:\ProgramData", r"C:\ProgramData", Some(0)), r"C:\Users\All Users").as_deref(), Some(r"C:\ProgramData"));
+        assert_eq!(t(reparse(junction, r"\??\D:\", "", None), r"C:\d").as_deref(), Some(r"D:\"));
+        assert_eq!(t(reparse(symlink, r"\??\UNC\srv\share\x", "", Some(0)), r"C:\n").as_deref(), Some(r"\\srv\share\x"));
+        // relative symbolic links lead from the link's folder
+        assert_eq!(t(reparse(symlink, r"..\b\c", r"..\b\c", Some(1)), r"C:\x\y\link").as_deref(), Some(r"C:\x\b\c"));
+        assert_eq!(t(reparse(symlink, r"..\..\..\..", "", Some(1)), r"C:\x\link").as_deref(), Some(r"C:\"));
+        assert_eq!(t(reparse(symlink, r"\top", "", Some(1)), r"\\?\E:\a\link").as_deref(), Some(r"E:\top"));
+        assert_eq!(t(reparse(symlink, r"..\..\..", "", Some(1)), r"\\srv\share\a\link").as_deref(), Some(r"\\srv\share"));
+        // a mount point of a drive that isn't there: still said in words
+        assert_eq!(t(reparse(junction, r"\??\Volume{00000000-0000-0000-0000-000000000000}\", "", None), r"C:\m").as_deref(), Some("a drive without a letter"));
+        // not a link, or cut short
+        assert_eq!(t(reparse(0x9000_001A, "x", "x", None), r"C:\c"), None);
+        assert_eq!(t(reparse(junction, r"\??\C:\x", "", None)[..12].to_vec(), r"C:\j"), None);
+    }
+
+    /// A real junction: read as a link (never followed), with its target; Windows' own "All Users" when it is there.
+    #[test]
+    fn reads_links() {
+        let root = std::env::temp_dir().join(format!("choppy-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link.display().to_string(), &root.join("target").display().to_string()])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if made {
+            let l = link_info(&link.to_string_lossy()).expect("a junction is a link");
+            assert_eq!(l.target.as_deref(), Some(root.join("target").to_string_lossy().as_ref()));
+            assert!(!l.windows_own());
+        }
+        assert!(link_info(&root.join("target").to_string_lossy()).is_none(), "a folder isn't a link");
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(l) = link_info(r"C:\Users\All Users") {
+            assert!(l.windows_own());
+            assert_eq!(l.target.as_deref(), Some(r"C:\ProgramData"));
+        }
+        if let Some(l) = link_info(r"C:\Users\Default User") {
+            assert!(l.windows_own());
+            assert_eq!(l.target.as_deref(), Some(r"C:\Users\Default"));
+        }
     }
 
     /// Deletes a test folder with odd names, a read-only file and a file kept open, the POSIX way.

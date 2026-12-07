@@ -28,6 +28,13 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+/// A folder that is a link to another place: a reparse point that stands for another name (a junction, a folder
+/// symbolic link, a mount point). Other reparse points (a folder a cloud storage app keeps in sync...) are folders like
+/// any, as the drive's table reads them.
+pub fn is_link(attrs: u32, tag: u32) -> bool {
+    attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & 0x2000_0000 != 0
+}
+
 #[repr(C)]
 struct UnicodeString {
     len: u16,
@@ -61,6 +68,8 @@ unsafe extern "system" {
 pub struct DirEntry<'a> {
     pub name: &'a [u16],
     pub attrs: u32,
+    /// a reparse point's tag (0 for the rest)
+    pub tag: u32,
     pub size: u64,
     pub alloc: u64,
     pub mtime: i64,
@@ -143,7 +152,8 @@ pub fn read(h: &DirHandle, buf: &mut ListBuf, mut each: impl FnMut(&DirEntry)) -
         let mut off = 0usize;
         loop {
             // FILE_FULL_DIR_INFO: NextEntryOffset 0, FileIndex 4, times 8..40 (LastWriteTime 24), EndOfFile 40,
-            // AllocationSize 48, FileAttributes 56, FileNameLength 60 (bytes), EaSize 64, FileName 68
+            // AllocationSize 48, FileAttributes 56, FileNameLength 60 (bytes), EaSize 64 (a reparse point: its tag),
+            // FileName 68
             if off + 68 > bytes {
                 break;
             }
@@ -161,6 +171,7 @@ pub fn read(h: &DirHandle, buf: &mut ListBuf, mut each: impl FnMut(&DirEntry)) -
                 each(&DirEntry {
                     name,
                     attrs,
+                    tag: if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 { rd32(64) } else { 0 },
                     size: rd64(40).max(0) as u64,
                     alloc: rd64(48).max(0) as u64,
                     mtime: rd64(24),

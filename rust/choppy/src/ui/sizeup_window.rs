@@ -4,18 +4,20 @@
 //! its kinds of files and its biggest files. Right-click: open, show in Explorer, properties, copy the path, delete.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+use crate::sizeup::bin;
 use crate::sizeup::delete::{self, Finished, Way};
 use crate::sizeup::force;
 use crate::sizeup::kinds::{KINDS, KindMap};
 use crate::sizeup::scan::{self, Scan, lock};
 use crate::sizeup::tree::{self, Tree};
 use crate::sizeup::view::{self, Item, Row, Seg, SortBy, Summary};
+use crate::sys::force::{LinkInfo, link_info};
 use crate::sys::gfx::{Cap, Image, Rect};
 use crate::sys::win::{self, Spec};
 use crate::ui::dialogs;
@@ -51,6 +53,7 @@ const COL_NAME: u32 = 20;
 const COL_SIZE: u32 = 21;
 const COL_FILES: u32 = 22;
 const COL_MOD: u32 = 23;
+const UNDO: u32 = 24;
 /// the parts of the path above the rings: CRUMB + n
 const CRUMB: u32 = 100;
 /// the start page's drives: DRIVE + n
@@ -96,6 +99,8 @@ const DEPTH: u8 = 4;
 const SIDE_RH: f64 = 46.0;
 
 const SEL_BG: u32 = 0xFF1C3148;
+/// "Link to ..." after a link's name, and its icon
+const LINK_TO: u32 = 0xFF8FB4D9;
 const HOT_BG: u32 = 0xFF242A31;
 const FOLDER: u32 = 0xFFE3B25A;
 
@@ -163,6 +168,21 @@ pub struct SizeupContent {
     /// folders closed to the user's account being listed by an administrator Choppy (the user clicked "Read as
     /// administrator"): the scan, how many, each one's tree (or why not) as it comes
     admin_run: Option<(Arc<Scan>, Vec<u32>, Arc<Mutex<Vec<(usize, Result<Tree, String>)>>>)>,
+    /// the links shown and where they lead, each read once (path -> the link; None: it couldn't be read)
+    links: HashMap<String, Option<LinkInfo>>,
+    /// what this window moved to the Recycle Bin in this scan, the last on top: Undo (Ctrl+Z) puts it back
+    undo: Vec<Undo>,
+    /// the last delete went to the Recycle Bin (or an Undo ran): "Undo" is offered beside the note
+    undo_offer: bool,
+}
+
+/// One item moved to the Recycle Bin: where it is there, and what the tree took out for it.
+struct Undo {
+    scan: Arc<Scan>,
+    binned: bin::Binned,
+    removed: tree::Removed,
+    name: String,
+    item: Item,
 }
 
 /// A program keeping folders to itself.
@@ -276,6 +296,9 @@ impl SizeupContent {
             held: None,
             held_skip: HashSet::new(),
             admin_run: None,
+            links: HashMap::new(),
+            undo: Vec::new(),
+            undo_offer: false,
         }
     }
 
@@ -305,6 +328,10 @@ impl SizeupContent {
         self.seg_hot = None;
         self.note = None;
         self.held = None;
+        // Undo belongs to the scan it was deleted in (the Recycle Bin keeps it after that); links are read again
+        self.undo.clear();
+        self.undo_offer = false;
+        self.links.clear();
         self.ver += 1;
         self.tick += 1;
         h.win.set_timer(T_TICK, 100);
@@ -588,9 +615,9 @@ impl SizeupContent {
             if root.flags & tree::DENIED != 0 { "Windows didn't let Choppy look inside this folder.".to_string() } else { "Choppy couldn't open this folder - is it still there?".to_string() }
         } else {
             format!(
-            "{} files  ·  {} folders{}",
-            format::count(root.total.files as i64),
-            format::count(root.total.dirs as i64),
+            "{}  ·  {}{}",
+            if root.total.files == 1 { "1 file".to_string() } else { format!("{} files", format::count(root.total.files as i64)) },
+            folders(root.total.dirs as usize),
             if self.on_disk { "  ·  on the disk".to_string() } else { format!("  ·  {} on the disk", format::size(root.total.alloc as i64)) }
         )
         };
@@ -669,6 +696,19 @@ impl SizeupContent {
             if let Some(n) = &self.note {
                 status.push(text(G_CHECK, icons(12.0), GOOD).vcenter().m(0.0, 1.0, 6.0, 0.0));
                 status.push(text(n.clone(), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 16.0, 0.0));
+                if self.undo_offer
+                    && let Some(u) = self.undo.last()
+                {
+                    let hot = ui.is_hot(UNDO);
+                    status.push(
+                        text("Undo", sf(13.5, SEMI), if hot { ACCENT_TEXT } else { LINK })
+                            .vcenter()
+                            .id(UNDO)
+                            .hand()
+                            .m(0.0, 0.0, 18.0, 0.0)
+                            .tip(format!("Brings {} back from the Recycle Bin (Ctrl+Z)", u.name)),
+                    );
+                }
             }
             status.push(text(what, sf(13.5, NORMAL), DIM).vcenter().m(0.0, 0.0, 14.0, 0.0));
             status.push(
@@ -730,6 +770,14 @@ impl SizeupContent {
         let bar_on = n as f64 * RH > self.list_h + 0.5;
         let first = ((self.top / RH).floor().max(0.0) as usize).min(n);
         let last = (first + (self.list_h / RH).ceil() as usize + 2).min(n);
+        // where the links on screen lead: read once each (not on network drives, where it can be slow)
+        for i in first..last {
+            if let Item::Dir(d) = self.rows[i].item
+                && t.dirs[d as usize].flags & tree::LINK != 0
+            {
+                self.links.entry(t.path(d).to_string_lossy()).or_insert_with_key(|p| if force::is_network(p) { None } else { link_info(p) });
+            }
+        }
         let mut list = vstack().m(0.0, 0.0, if bar_on { 0.0 } else { GUTTER }, 0.0).child(panel().h(first as f64 * RH));
         for i in first..last {
             let r = self.rows[i];
@@ -771,6 +819,8 @@ impl SizeupContent {
         let picked = self.sel == Some(r.item);
         let hot = ui.is_hot(id);
         let lead = 8.0 + r.depth as f64 * INDENT;
+        // a link: where it leads (after its name), and what that means (its tip)
+        let mut link_to: Option<(String, String)> = None;
         let (name, size, pct, files, modified, icon, dim): (String, String, f64, String, String, El, bool) = match r.item {
             Item::Dir(d) => {
                 let dir = &t.dirs[d as usize];
@@ -780,8 +830,13 @@ impl SizeupContent {
                 let pct = if pv > 0 { v as f64 * 100.0 / pv as f64 } else { 0.0 };
                 let denied = dir.flags & (tree::DENIED | tree::FAILED) != 0;
                 let link = dir.flags & tree::LINK != 0;
+                if link {
+                    let name = String::from_utf16_lossy(t.name(dir.name));
+                    let l = self.links.get(&t.path(d).to_string_lossy()).cloned().flatten();
+                    link_to = Some(link_words(&name, l.as_ref()));
+                }
                 let size = if link {
-                    "link".into()
+                    String::new()
                 } else if denied && dir.total.files == 0 {
                     "no access".into()
                 } else if dir.flags & tree::LISTED == 0 {
@@ -790,7 +845,7 @@ impl SizeupContent {
                     format::size(v as i64)
                 };
                 let glyph = if link {
-                    text("\u{E71B}", icons(13.0), FAINT)
+                    link_icon()
                 } else if denied {
                     text("\u{E72E}", icons(13.0), FAINT)
                 } else if dir.flags & tree::VIRTUAL != 0 {
@@ -833,10 +888,15 @@ impl SizeupContent {
         .size(54.0, 5.0)
         .vcenter();
         let fg = if dim { DIM } else if matches!(r.item, Item::File(_)) { TEXT2 } else { TEXT };
+        let weight = if matches!(r.item, Item::Dir(_)) { SEMI } else { NORMAL };
+        let label = match &link_to {
+            Some((to, _)) => runs(vec![run(name, 13.0, weight, fg), run(format!("    {to}"), 13.0, NORMAL, LINK_TO)]),
+            None => text(name, sf(13.0, weight), fg),
+        };
         let name_cell = grid(&[Len::Px(lead), Len::Px(16.0), Len::Px(24.0), Len::Star(1.0)], &[])
             .child(chevron.col(1))
             .child(icon.col(2).vcenter())
-            .child(text(name, sf(13.0, if matches!(r.item, Item::Dir(_)) { SEMI } else { NORMAL }), fg).trimmed().vcenter().col(3));
+            .child(label.trimmed().vcenter().col(3));
         let g = grid(&[Len::Star(1.0), Len::Px(W_SIZE), Len::Px(W_PCT), Len::Px(W_FILES), Len::Px(W_MOD)], &[])
             .child(name_cell)
             .child(text(size, sf(13.0, NORMAL), if dim { FAINT } else { TEXT2 }).right().vcenter().m(0.0, 0.0, 12.0, 0.0).col(1))
@@ -858,7 +918,7 @@ impl SizeupContent {
         } else {
             None
         };
-        border(bg, None, 0.0, 5.0, Th::default()).h(RH).id(id).child(g)
+        border(bg, None, 0.0, 5.0, Th::default()).h(RH).id(id).tip_opt(link_to.map(|(_, tip)| tip)).child(g)
     }
 
     fn side(&mut self, ui: &UiState, t: &Tree, center: u32) -> El {
@@ -906,12 +966,20 @@ impl SizeupContent {
             let d = &t.dirs[center as usize];
             format!("{} {}", format::count(d.total.files as i64), if d.total.files == 1 { "file" } else { "files" })
         };
+        // a link picked: it has nothing of its own - where it leads instead
+        let (big, sub) = match shown {
+            Item::Dir(d) if t.dirs[d as usize].flags & tree::LINK != 0 => {
+                let to = self.links.get(&t.path(d).to_string_lossy()).cloned().flatten().and_then(|l| l.target);
+                ("Link".to_string(), to.map(|x| format!("to {x}")).unwrap_or_else(|| "to another place".into()))
+            }
+            _ => (format::size(amount as i64), sub),
+        };
         let middle = vstack()
             .center()
             .max_w(128.0)
             .child(text(label, sf(12.5, SEMI), TEXT2).trimmed().ha(Al::Center))
-            .child(text(format::size(amount as i64), display(19.0, SEMI), TEXT).ha(Al::Center).m(0.0, 1.0, 0.0, 1.0))
-            .child(text(sub, sf(11.5, NORMAL), DIM).ha(Al::Center));
+            .child(text(big, display(19.0, SEMI), TEXT).ha(Al::Center).m(0.0, 1.0, 0.0, 1.0))
+            .child(text(sub, sf(11.5, NORMAL), DIM).trimmed().ha(Al::Center));
         let ring_panel = panel().h(RING_H).m(8.0, 4.0, 8.0, 0.0).id(RINGS).named("Rings").child(rings).child(middle);
 
         // kinds or the biggest files
@@ -1154,9 +1222,16 @@ impl SizeupContent {
         }
         let Some(path) = self.item_path(it) else { return };
         let path = path.to_string_lossy();
+        // a link: only the link goes, never what it leads to - said so, with where it leads
+        let link = matches!(it, Item::Dir(d) if self.with_tree(|t| t.dirs[d as usize].flags & tree::LINK != 0).unwrap_or(false));
+        let led_to = if link { link_info(&path).and_then(|l| l.target) } else { None };
         let Some((name, what)) = self.with_tree(|t| {
             let name = String::from_utf16_lossy(view::name_of(t, it));
             let what = match it {
+                Item::Dir(_) if link => match &led_to {
+                    Some(to) => format!("Link to {to}"),
+                    None => "Link to another place".into(),
+                },
                 Item::Dir(d) => {
                     let s = &t.dirs[d as usize].total;
                     let n = |v: u64, one: &str, many: &str| format!("{} {}", format::count(v as i64), if v == 1 { one } else { many });
@@ -1174,10 +1249,19 @@ impl SizeupContent {
             return;
         }
         let warn = force::warning(&path).map(|w| format!("\n\n{w}")).unwrap_or_default();
-        let head = format!("{name}\n{what}");
+        let only = match (&led_to, link) {
+            (Some(to), _) => format!("\n\nOnly the link goes: {to} and what is in it stay as they are."),
+            (None, true) => "\n\nOnly the link goes: the folder it leads to stays as it is.".into(),
+            _ => String::new(),
+        };
+        let head = format!("{name}\n{what}{only}");
         let (title, text, yes) = match way {
             Way::Recycle => ("Move it to the Recycle Bin?", format!("{head}{warn}"), "Delete"),
-            Way::Permanent => ("Delete it for good?", format!("{head}\n\nIt won't go to the Recycle Bin, and this can't be undone.{warn}"), "Delete for good"),
+            Way::Permanent => (
+                "Delete it for good?",
+                format!("{head}\n\nIt won't go to the Recycle Bin, and this can't be undone. Delete (Del) moves it to the Recycle Bin instead, where Undo can bring it back.{warn}"),
+                "Delete for good",
+            ),
             _ => (
                 "Force delete it?",
                 format!(
@@ -1217,6 +1301,33 @@ impl SizeupContent {
         h.invalidate();
     }
 
+    /// Undo (Ctrl+Z): the last item this window moved to the Recycle Bin goes back where it was, and into the tree
+    /// as it was.
+    fn undo(&mut self, h: &mut Host) {
+        if self.deleting.is_some() || !self.scan.as_ref().is_some_and(|s| s.done()) {
+            return;
+        }
+        let Some(u) = self.undo.pop() else { return };
+        match bin::restore(&u.binned) {
+            Ok(()) => {
+                let back = self.scan.as_ref().filter(|s| Arc::ptr_eq(s, &u.scan)).is_some_and(|s| lock(&s.tree).put_back(&u.removed));
+                if back {
+                    self.sel = Some(u.item);
+                    self.reveal = true;
+                }
+                self.note = Some(if back { format!("{} is back", u.name) } else { format!("{} is back - rescan to see it here", u.name) });
+                self.undo_offer = true;
+                self.ver += 1;
+                self.tick += 1;
+            }
+            Err(why) => {
+                self.note = None;
+                dialogs::show(Some(h.win), "Couldn't bring it back", &why, "OK", None, |_| {});
+            }
+        }
+        h.invalidate();
+    }
+
     /// A delete ended: the tree loses what is gone and gets a fresh scan of what is still there; problems are told.
     fn finish(&mut self, h: &mut Host, d: Deleting, f: Finished) {
         let way = d.run.way;
@@ -1225,12 +1336,20 @@ impl SizeupContent {
             let mut t = lock(&s.tree);
             let before = t.dirs[0].total.bytes;
             let parents: Vec<u32> = d.items.iter().map(|&it| view::parent_of(&t, it)).collect();
+            let mut undone = Vec::new();
+            let mut went: Vec<String> = Vec::new();
             for (i, &it) in d.items.iter().enumerate() {
                 if f.gone.get(i) == Some(&true) {
-                    match it {
-                        Item::Dir(x) => t.remove_dir(x),
-                        Item::File(x) => t.remove_file(x as usize),
-                        Item::Files(_) => {}
+                    let name = String::from_utf16_lossy(view::name_of(&t, it));
+                    went.push(name.clone());
+                    let removed = match it {
+                        Item::Dir(x) => Some(t.remove_dir(x)),
+                        Item::File(x) => Some(t.remove_file(x as usize)),
+                        Item::Files(_) => None,
+                    };
+                    // in the Recycle Bin: Undo can put it back
+                    if let (Some(removed), Some(Some(binned))) = (removed, f.binned.get(i)) {
+                        undone.push(Undo { scan: s.clone(), binned: binned.clone(), removed, name, item: it });
                     }
                 } else if let (Some(Some(fresh)), Item::Dir(x)) = (f.fresh.get(i), it) {
                     t.graft(x, fresh);
@@ -1244,14 +1363,29 @@ impl SizeupContent {
                 self.sel = Some(Item::Dir(p));
                 self.reveal = true;
             }
-            let gone_any = f.gone.iter().any(|&g| g) || freed > 0;
+            let gone_any = !went.is_empty() || freed > 0;
+            // what went: its size, or (a link, empty files: nothing freed) its name
+            let what = match went.as_slice() {
+                _ if freed > 0 => format::size(freed as i64),
+                [one] => one.clone(),
+                many => format!("{} items", format::count(many.len() as i64)),
+            };
             self.note = match way {
                 Way::Rescan => None,
                 _ if !gone_any => None,
-                Way::Recycle => Some(format!("{} moved to the Recycle Bin", format::size(freed as i64))),
-                _ if !o.at_restart.is_empty() => Some(format!("{} deleted  ·  the rest at the next restart", format::size(freed as i64))),
-                _ => Some(format!("{} deleted", format::size(freed as i64))),
+                Way::Recycle => Some(format!("{what} moved to the Recycle Bin")),
+                _ if !o.at_restart.is_empty() => Some(format!("{what} deleted  ·  the rest at the next restart")),
+                _ => Some(format!("{what} deleted")),
             };
+            match way {
+                Way::Rescan => {}
+                Way::Recycle => {
+                    self.undo_offer = !undone.is_empty();
+                    self.undo.extend(undone);
+                }
+                // deleted for good: nothing to undo for it
+                _ => self.undo_offer = false,
+            }
             self.ver += 1;
             self.tick += 1;
         }
@@ -1630,7 +1764,17 @@ impl SizeupContent {
                 self.rows
                     .iter()
                     .take(rest.parse().unwrap_or(30))
-                    .map(|r| format!("{}{}{}", "  ".repeat(r.depth as usize), String::from_utf16_lossy(view::name_of(&t, r.item)), if r.open { "/" } else { "" }))
+                    .map(|r| {
+                        // a link: what its row says after the name (once it was on screen)
+                        let link = match r.item {
+                            Item::Dir(d) if t.dirs[d as usize].flags & tree::LINK != 0 => {
+                                let l = self.links.get(&t.path(d).to_string_lossy()).cloned().flatten();
+                                format!(" [{}{}]", link_words("", l.as_ref()).0, if l.is_some_and(|l| l.windows_own()) { ", Windows' own" } else { "" })
+                            }
+                            _ => String::new(),
+                        };
+                        format!("{}{}{}{link}", "  ".repeat(r.depth as usize), String::from_utf16_lossy(view::name_of(&t, r.item)), if r.open { "/" } else { "" })
+                    })
                     .collect::<Vec<_>>()
                     .join("|")
             }
@@ -1656,6 +1800,7 @@ impl SizeupContent {
                     "modified" => COL_MOD,
                     "held" => HELD,
                     "admin" => ADMIN_READ,
+                    "undo" => UNDO,
                     r if r.starts_with("drive ") => DRIVE + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("row ") => ROW + r[4..].parse::<u32>().unwrap_or(0),
                     _ => return "unknown".into(),
@@ -1699,8 +1844,13 @@ impl SizeupContent {
             }
             "deleting" => match &self.deleting {
                 Some(d) => format!("busy phase={} deleted={}", d.run.progress.phase(), d.run.progress.deleted.load(Relaxed)),
-                None => format!("idle note={}", self.note.clone().unwrap_or_default()),
+                None => format!("idle note={} undo={}{}", self.note.clone().unwrap_or_default(), self.undo.len(), if self.undo_offer { " offered" } else { "" }),
             },
+            "undo" => {
+                // Ctrl+Z
+                self.undo(h);
+                format!("note={} undo={}", self.note.clone().unwrap_or_default(), self.undo.len())
+            }
             "menu" => {
                 // the right-click menu of the picked item
                 if let Some(it) = self.sel {
@@ -1723,6 +1873,52 @@ fn folder_icon() -> El {
         cv.fill(Rect::new(x + 1.0, y + 4.0, 14.0, 1.0), 0x30FFFFFF);
     })
     .size(16.0, 13.0)
+}
+
+/// A link to another folder: an outlined folder with an arrow, as Windows marks a shortcut - not a folder of its own.
+fn link_icon() -> El {
+    draw((16.0, 13.0), |cv, r| {
+        let (x, y) = (r.x, r.y + (r.h - 13.0) / 2.0);
+        cv.stroke_round(Rect::new(x + 0.5, y + 2.5, 15.0, 10.0), 2.0, LINK_TO, 1.0);
+        cv.fill_round(Rect::new(x + 0.5, y + 0.5, 6.0, 3.0), 1.0, LINK_TO);
+        // the shortcut's arrow, bottom left
+        cv.fill_round(Rect::new(x, y + 6.0, 8.0, 7.0), 1.5, 0xFF1A1E24);
+        if let Some(p) = cv.path(|b| {
+            b.begin(x + 1.8, y + 12.0, false);
+            b.bezier((x + 1.8, y + 9.0), (x + 3.0, y + 8.2), (x + 6.2, y + 8.2));
+            b.end(false);
+        }) {
+            cv.stroke_path(&p, TEXT2, 1.3, Cap::Round);
+        }
+        if let Some(p) = cv.path(|b| {
+            b.begin(x + 4.4, y + 6.6, false);
+            b.line(x + 6.6, y + 8.2);
+            b.line(x + 4.4, y + 9.8);
+            b.end(false);
+        }) {
+            cv.stroke_path(&p, TEXT2, 1.3, Cap::Round);
+        }
+    })
+    .size(16.0, 13.0)
+}
+
+/// What a link's row says after its name ("Link to C:\ProgramData"), and its tip.
+fn link_words(name: &str, l: Option<&LinkInfo>) -> (String, String) {
+    let to = l.and_then(|l| l.target.clone());
+    let short = match &to {
+        Some(t) => format!("Link to {t}"),
+        None => "Link to another place".into(),
+    };
+    let mut tip = match &to {
+        Some(t) => format!("{name} is a link to {t}: the same folder, reached from here too. What is in it is counted in {t}, not here."),
+        None => format!("{name} is a link to another place: what is in it is counted there, not here."),
+    };
+    if l.is_some_and(|l| l.windows_own()) {
+        tip += " Windows keeps this link for programs that still use its old name, so Chopping Trees won't delete it.";
+    } else {
+        tip += " Deleting it deletes only the link.";
+    }
+    (short, tip)
 }
 
 /// The rings' middle and size in a box: (center x, y, inner radius, ring width).
@@ -1834,6 +2030,7 @@ impl Content for SizeupContent {
             RESCAN => self.rescan(h),
             HELD => self.ask_held(h, false),
             ADMIN_READ => self.read_as_admin(h),
+            UNDO => self.undo(h),
             SIZE_TAB | DISK_TAB => {
                 self.on_disk = id == DISK_TAB;
                 self.ver += 1;
@@ -2039,6 +2236,7 @@ impl Content for SizeupContent {
         const VK_APPS: u16 = 0x5D;
         const VK_F5: u16 = 0x74;
         const VK_C: u16 = 0x43;
+        const VK_Z: u16 = 0x5A;
         const VK_DELETE: u16 = 0x2E;
         if self.scan.is_none() {
             return false;
@@ -2106,6 +2304,7 @@ impl Content for SizeupContent {
                     win::set_clipboard_text(&p.to_string_lossy());
                 }
             }
+            VK_Z if ctrl => self.undo(h),
             _ => return false,
         }
         self.reveal = true;

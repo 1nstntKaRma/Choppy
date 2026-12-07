@@ -21,7 +21,7 @@ use super::mft::Progress;
 use super::table::{self, Job, Work};
 use super::tree::{self, Dir, File, NONE, Sums, Tree};
 use crate::engine::{paths, volume_probe};
-use crate::sys::dirlist::{self, DirHandle, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, ListBuf};
+use crate::sys::dirlist::{self, DirHandle, FILE_ATTRIBUTE_DIRECTORY, ListBuf};
 use crate::wstr::WString;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -121,6 +121,7 @@ pub struct Scan {
 struct Seen {
     name: (u32, u16),
     attrs: u32,
+    link: bool,
     size: u64,
     alloc: u64,
     mtime: i64,
@@ -569,6 +570,7 @@ impl Scan {
                     seen.push(Seen {
                         name: (at, len as u16),
                         attrs: e.attrs,
+                        link: dir && dirlist::is_link(e.attrs, e.tag),
                         size: if dir { 0 } else { e.size },
                         alloc: if dir { 0 } else { e.alloc },
                         mtime: e.mtime,
@@ -595,7 +597,7 @@ impl Scan {
                     newest = newest.max(s.mtime);
                 }
                 if s.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                    let link = s.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                    let link = s.link;
                     let n = t.add_name(name);
                     let id = t.dirs.len() as u32;
                     t.dirs.push(Dir {

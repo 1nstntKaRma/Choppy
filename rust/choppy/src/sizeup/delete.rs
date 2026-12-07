@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::bin;
 use super::force::{self, Failure, Outcome, Progress};
 use super::scan::{self, Scan};
 use super::tree::Tree;
@@ -36,6 +37,8 @@ pub struct Finished {
     pub fresh: Vec<Option<Tree>>,
     /// what went wrong before anything could be done (the administrator prompt answered No...)
     pub error: Option<String>,
+    /// to the Recycle Bin: for each target, where it is in the Recycle Bin now (for Undo)
+    pub binned: Vec<Option<bin::Binned>>,
 }
 
 pub struct Run {
@@ -55,6 +58,7 @@ impl Run {
                 gone: vec![false; targets.len()],
                 fresh: targets.iter().map(|_| None).collect(),
                 error: Some("The delete stopped on an error".into()),
+                binned: targets.iter().map(|_| None).collect(),
             });
             *scan::lock(&r.result) = Some(f);
         });
@@ -74,6 +78,8 @@ impl Run {
 fn work(way: Way, targets: &[Target], owner: isize, p: &Progress) -> Finished {
     let paths: Vec<String> = targets.iter().map(|t| t.path.clone()).collect();
     let mut error = None;
+    // when it went to the Recycle Bin: it is found there by its path and this time (for Undo)
+    let since = sys::now_file_time();
     let mut outcome = match way {
         Way::Recycle => {
             p.set_phase("Moving to the Recycle Bin");
@@ -107,7 +113,8 @@ fn work(way: Way, targets: &[Target], owner: isize, p: &Progress) -> Finished {
         error = None;
     }
     let fresh = targets.iter().zip(&gone).map(|(t, g)| (!g && t.dir).then(|| rescan(&t.path))).collect();
-    Finished { outcome, gone, fresh, error }
+    let binned = targets.iter().zip(&gone).map(|(t, &g)| (way == Way::Recycle && g).then(|| bin::find(&t.path, t.dir, since)).flatten()).collect();
+    Finished { outcome, gone, fresh, error, binned }
 }
 
 /// One folder scanned on its own.

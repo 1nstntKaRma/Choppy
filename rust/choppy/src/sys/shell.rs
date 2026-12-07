@@ -219,6 +219,34 @@ pub fn notify_item_updated(path: &WString) {
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_FLAGS(SHCNF_PATHW | SHCNF_FLUSHNOWAIT), Some(p.as_ptr() as *const _), None) }
 }
 
+/// Explorer is told an item came back from the Recycle Bin: it is at `path` again, and `binned` (its place in the
+/// Recycle Bin) is gone; the Recycle Bin's icon shows whether anything is left in it.
+pub fn notify_restored(path: &WString, binned: &WString, dir: bool) {
+    use windows::Win32::UI::Shell::{SHCNE_CREATE, SHCNE_DELETE, SHCNE_MKDIR, SHCNE_RMDIR};
+    #[link(name = "shell32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn SHUpdateRecycleBinIcon();
+    }
+    let (p, b) = (path.to_wide_z(), binned.to_wide_z());
+    let flags = SHCNF_FLAGS(SHCNF_PATHW | SHCNF_FLUSHNOWAIT);
+    unsafe {
+        SHChangeNotify(if dir { SHCNE_MKDIR } else { SHCNE_CREATE }, flags, Some(p.as_ptr() as *const _), None);
+        SHChangeNotify(if dir { SHCNE_RMDIR } else { SHCNE_DELETE }, flags, Some(b.as_ptr() as *const _), None);
+        SHUpdateRecycleBinIcon();
+    }
+}
+
+/// The root of the drive `path` is on: "C:\" (a folder another drive is mounted on: that folder, ending in "\").
+pub fn volume_root(path: &WString) -> Option<WString> {
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let w = path.to_wide_z();
+    let mut buf = vec![0u16; 1024];
+    unsafe { GetVolumePathNameW(PCWSTR(w.as_ptr()), &mut buf) }.ok()?;
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    (!s.is_empty()).then(|| WString::from(if s.ends_with('\\') { s } else { s + r"\" }))
+}
+
 /// SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT): Explorer looks at every icon again.
 pub fn notify_assoc_changed() {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLAGS(SHCNF_IDLIST | SHCNF_FLUSHNOWAIT), None, None) }

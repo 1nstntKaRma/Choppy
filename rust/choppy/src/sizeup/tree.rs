@@ -83,6 +83,14 @@ pub struct Tree {
     pub generation: u64,
 }
 
+/// What remove_dir / remove_file took out of the tree, kept so Tree::put_back can put it back (an undo).
+#[derive(Clone)]
+pub enum Removed {
+    /// the folder, and each folder of its branch as it was: (folder, own, total, files, flags)
+    Dir { d: u32, was: Vec<(u32, Sums, Sums, (u32, u32), u8)> },
+    File { fi: usize, file: File },
+}
+
 /// An extension as a number: 7 bits a character, up to 18 printable ASCII characters, lowercase (None = no
 /// extension, or one Size up doesn't group).
 pub fn ext_key(name: &[u16]) -> Option<u128> {
@@ -259,8 +267,16 @@ impl Tree {
         t
     }
 
-    /// Takes a folder out of the totals (it was deleted): everything above it shrinks, it stays empty.
-    pub fn remove_dir(&mut self, d: u32) {
+    /// Takes a folder out of the totals (it was deleted): everything above it shrinks, it stays empty. What it was is
+    /// returned, for put_back.
+    pub fn remove_dir(&mut self, d: u32) -> Removed {
+        let was: Vec<(u32, Sums, Sums, (u32, u32), u8)> =
+            self.subtree(d).into_iter().map(|x| (x, self.dirs[x as usize].own, self.dirs[x as usize].total, self.dirs[x as usize].files, self.dirs[x as usize].flags)).collect();
+        self.take_dir(d);
+        Removed::Dir { d, was }
+    }
+
+    fn take_dir(&mut self, d: u32) {
         let gone = self.dirs[d as usize].total;
         let mut up = gone;
         up.dirs += 1; // the folder itself
@@ -285,11 +301,65 @@ impl Tree {
         self.generation += 1;
     }
 
-    /// Takes one file out (it was deleted).
-    pub fn remove_file(&mut self, fi: usize) {
+    /// Puts back what remove_dir / remove_file took out (it came back from the Recycle Bin), as it was: the totals
+    /// above it grow again. False: the tree changed around it meanwhile (its folder is gone, or was read again) - it
+    /// is left out.
+    pub fn put_back(&mut self, r: &Removed) -> bool {
+        match r {
+            Removed::Dir { d, was } => {
+                let d = *d;
+                let Some(dir) = self.dirs.get(d as usize) else { return false };
+                let parent = dir.parent;
+                if dir.flags & GONE == 0 || parent == NONE || self.dirs[parent as usize].flags & GONE != 0 {
+                    return false;
+                }
+                for &(x, own, total, files, flags) in was {
+                    let dir = &mut self.dirs[x as usize];
+                    dir.own = own;
+                    dir.total = total;
+                    dir.files = files;
+                    dir.flags = flags;
+                }
+                let mut up = self.dirs[d as usize].total;
+                up.dirs += 1;
+                let p = &mut self.dirs[parent as usize];
+                p.children.push(d);
+                p.own.dirs += 1;
+                let mut at = parent;
+                while at != NONE {
+                    self.dirs[at as usize].total.add(&up);
+                    at = self.dirs[at as usize].parent;
+                }
+            }
+            Removed::File { fi, file } => {
+                let (fi, f) = (*fi, *file);
+                let Some(now) = self.files.get(fi) else { return false };
+                let Some(dir) = self.dirs.get(f.dir as usize) else { return false };
+                let (start, count) = dir.files;
+                // still in its folder's own files (a fresh read of the folder moves them)
+                if now.dir != NONE || dir.flags & GONE != 0 || !(start as usize..(start + count) as usize).contains(&fi) {
+                    return false;
+                }
+                self.files[fi] = f;
+                let s = Sums { bytes: f.size, alloc: f.alloc, files: 1, dirs: 0 };
+                self.dirs[f.dir as usize].own.add(&s);
+                let mut at = f.dir;
+                while at != NONE {
+                    self.dirs[at as usize].total.add(&s);
+                    at = self.dirs[at as usize].parent;
+                }
+            }
+        }
+        self.generation += 1;
+        true
+    }
+
+    /// Takes one file out (it was deleted). What it was is returned, for put_back.
+    pub fn remove_file(&mut self, fi: usize) -> Removed {
         let f = self.files[fi];
+        let removed = Removed::File { fi, file: f };
         if f.dir == NONE {
-            return;
+            return removed;
         }
         let s = Sums { bytes: f.size, alloc: f.alloc, files: 1, dirs: 0 };
         self.dirs[f.dir as usize].own.sub(&s);
@@ -302,6 +372,7 @@ impl Tree {
         self.files[fi].size = 0;
         self.files[fi].alloc = 0;
         self.generation += 1;
+        removed
     }
 
     /// Puts a fresh scan of folder `d` (`sub`, scanned on its own) in place of what the tree had for it: what was below
@@ -551,12 +622,63 @@ mod tests {
         t.dirs[0].total = Sums { bytes: 100, alloc: 4096, files: 1, dirs: 1 };
         assert_eq!(t.path(1).to_string_lossy(), r"C:\Users");
         assert_eq!(t.file_path(&t.files[0]).to_string_lossy(), r"C:\Users\a.bin");
-        t.remove_file(0);
+        let file = t.remove_file(0);
         assert_eq!(t.dirs[0].total, Sums { bytes: 0, alloc: 0, files: 0, dirs: 1 });
-        t.remove_dir(1);
+        let dir = t.remove_dir(1);
         assert_eq!(t.dirs[0].total, Sums::default());
         assert!(t.dirs[0].children.is_empty());
         assert_eq!(t.dirs[1].flags & GONE, GONE);
+        // undone in turn (the folder first, then its file): back as it was
+        assert!(!t.put_back(&file), "its folder is gone");
+        assert!(t.put_back(&dir));
+        assert_eq!(t.dirs[0].total, Sums { bytes: 0, alloc: 0, files: 0, dirs: 1 });
+        assert_eq!((t.dirs[0].children.clone(), t.dirs[1].flags), (vec![1], LISTED));
+        assert!(!t.put_back(&dir), "it is back already");
+        assert!(t.put_back(&file));
+        assert_eq!(t.dirs[0].total, Sums { bytes: 100, alloc: 4096, files: 1, dirs: 1 });
+        assert_eq!(t.dirs[1].own, Sums { bytes: 100, alloc: 4096, files: 1, dirs: 0 });
+        assert_eq!(t.files_of(1).collect::<Vec<_>>(), vec![0]);
+        assert!(!t.put_back(&file), "it is back already");
+    }
+
+    /// A folder deleted from deep in a branch, then a fresh read of its parent: putting it back still adds up; a
+    /// file whose folder was read again meanwhile is left out.
+    #[test]
+    fn put_back_after_a_fresh_read() {
+        let mut t = Tree::new(&WString::from(r"C:\"), false);
+        let s = |b: u64, f: u64, d: u64| Sums { bytes: b, alloc: b, files: f, dirs: d };
+        for (name, parent) in [("a", 0u32), ("b", 1), ("c", 2)] {
+            let n = t.add_name(&w(name));
+            let id = t.dirs.len() as u32;
+            t.dirs.push(Dir { parent, name: n, files: (0, 0), children: vec![], own: Sums::default(), total: Sums::default(), newest: 0, flags: LISTED });
+            t.dirs[parent as usize].children.push(id);
+            t.dirs[parent as usize].own.dirs = 1;
+        }
+        let fname = t.add_name(&w("x.bin"));
+        t.files.push(File { size: 10, alloc: 10, mtime: 0, name_at: fname.0, dir: 3, name_len: fname.1, ext: 0 });
+        t.files.push(File { size: 5, alloc: 5, mtime: 0, name_at: fname.0, dir: 1, name_len: fname.1, ext: 0 });
+        t.dirs[3].files = (0, 1);
+        t.dirs[1].files = (1, 1);
+        t.dirs[3].own = s(10, 1, 0);
+        t.dirs[3].total = s(10, 1, 0);
+        t.dirs[2].total = s(10, 1, 1);
+        t.dirs[1].own = s(5, 1, 1);
+        t.dirs[1].total = s(15, 2, 2);
+        t.dirs[0].total = s(15, 2, 3);
+        let before = t.dirs[0].total;
+        let b = t.remove_dir(2);
+        let f = t.remove_file(1);
+        assert_eq!(t.dirs[0].total, s(0, 0, 1));
+        // "a" read again: nothing in it now
+        let mut fresh = Tree::new(&WString::from(r"C:\a"), false);
+        fresh.dirs[0].flags = LISTED;
+        t.graft(1, &fresh);
+        assert!(!t.put_back(&f), "its folder was read again");
+        assert!(t.put_back(&b));
+        assert_eq!(t.dirs[0].total, s(10, 1, 3));
+        assert_eq!(t.dirs[1].total, s(10, 1, 2));
+        assert_eq!(t.path(3).to_string_lossy(), r"C:\a\b\c");
+        assert_ne!(t.dirs[0].total, before);
     }
 
     /// A tree handed over as bytes comes back the same; a cut or changed one doesn't come back.

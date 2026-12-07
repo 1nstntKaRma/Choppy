@@ -78,6 +78,11 @@ fn plain(p: &str) -> &str {
     p.strip_prefix(r"\\?\").unwrap_or(p)
 }
 
+/// "C:\x" as a long path, for the calls that take one.
+pub fn long_path(p: &str) -> String {
+    long(p)
+}
+
 /// "C:\x" as a long path for the calls that take one (\\?\C:\x, \\?\UNC\server\share\x).
 fn long(p: &str) -> String {
     if p.starts_with(r"\\?\") {
@@ -116,7 +121,7 @@ fn is_unc(p: &str) -> bool {
     p.starts_with(r"\\?\UNC\") || (p.starts_with(r"\\") && !p.starts_with(r"\\?\"))
 }
 
-fn is_network(p: &str) -> bool {
+pub fn is_network(p: &str) -> bool {
     if is_unc(p) {
         return true;
     }
@@ -166,6 +171,15 @@ pub fn blocked(path: &str) -> Option<String> {
     let k = key(path);
     if let Some(why) = protected().get(&k) {
         return Some((*why).into());
+    }
+    // C:\Users\All Users (to C:\ProgramData), Default User, My Documents, Application Data...: Windows' own links
+    if let Some(l) = nt::link_info(path)
+        && l.windows_own()
+    {
+        return Some(match l.target {
+            Some(t) => format!("a link Windows itself keeps, to {t} - programs still find their files through it"),
+            None => "a link Windows itself keeps - programs still find their files through it".into(),
+        });
     }
     if let Some(i) = k.rfind('\\') {
         let (parent, name) = (&k[..i], &k[i + 1..]);
@@ -885,6 +899,46 @@ mod tests {
         assert!(blocked(&format!(r"{profile}\Documents")).is_some());
         assert!(blocked(&format!(r"{profile}\Documents\x")).is_none());
         assert!(warning(&format!(r"{profile}\Documents\x")).is_none());
+        // Windows' own links, where this PC has them
+        for l in [r"C:\Users\All Users".to_string(), r"C:\Users\Default User".into(), format!(r"{profile}\My Documents"), format!(r"{profile}\Application Data")] {
+            if nt::link_info(&l).is_some() {
+                let why = blocked(&l).unwrap_or_default();
+                assert!(why.starts_with("a link Windows itself keeps"), "{l}: {why}");
+            }
+        }
+    }
+
+    /// A junction is deleted as itself - what it leads to stays - alone or inside a folder deleted; one made by the
+    /// user (not hidden + system) isn't kept from deleting.
+    #[test]
+    fn links_go_alone() {
+        let root = std::env::temp_dir().join(format!("choppy-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        std::fs::write(target.join("sub").join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir_all(root.join("box")).unwrap();
+        let junction = |at: &Path| {
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &at.display().to_string(), &target.display().to_string()])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !junction(&root.join("link")) || !junction(&root.join("box").join("inner")) {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let link = root.join("link").to_string_lossy().to_string();
+        assert_eq!(blocked(&link), None, "a link the user made");
+        let p = Progress::default();
+        let o = run(std::slice::from_ref(&link), false, 0, &p);
+        assert!(o.failures.is_empty(), "{:?}", o.failures);
+        assert!(!root.join("link").exists());
+        let o = run(&[root.join("box").to_string_lossy().to_string()], false, 0, &p);
+        assert!(o.failures.is_empty(), "{:?}", o.failures);
+        assert!(!root.join("box").exists());
+        assert_eq!(std::fs::read(target.join("sub").join("keep.txt")).unwrap(), b"keep", "what the links lead to stays");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn make_tree(root: &Path) {
