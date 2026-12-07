@@ -1,5 +1,5 @@
-//! Size up (2.07): what fills a drive, a folder or the whole PC. Opened from the right-click menu of a folder or a
-//! drive, or with Choppy itself (its start page: the drives, the whole PC, a folder to choose). The scan shows
+//! Size up (2.07): what fills a drive, a folder or My Computer. Opened from the right-click menu of a folder or a
+//! drive, or with Choppy itself (its start page: the drives, My Computer, a folder to choose). The scan shows
 //! while it runs: the folder tree (biggest first, opened as far as you like), the rings around the folder picked,
 //! its kinds of files and its biggest files. Right-click: open, show in Explorer, properties, copy the path, delete.
 
@@ -61,6 +61,10 @@ const SPLIT_RINGS: u32 = 26;
 const SPLIT_PLACES: u32 = 27;
 const PLACES_BAR: u32 = 28;
 const PAGE_BAR: u32 = 29;
+/// the start page's settings: My Computer takes in the network and cloud drives; the percent shows used / free
+const ALL_DRIVES: u32 = 30;
+const PCT_USED: u32 = 31;
+const PCT_FREE: u32 = 32;
 /// the parts of the path above the rings: CRUMB + n
 const CRUMB: u32 = 100;
 /// the start page's drives: DRIVE + n
@@ -69,7 +73,7 @@ const DRIVE: u32 = 300;
 const KIND: u32 = 400;
 /// the biggest files: BIG + n
 const BIG: u32 = 1000;
-/// the start page's places (This PC, the drives, the folders under them, Desktop...): PLACE + n
+/// the start page's places (My Computer, the drives, the folders under them, Desktop...): PLACE + n
 const PLACE: u32 = 10_000;
 /// the tree's rows: ROW + n
 const ROW: u32 = 1_000_000;
@@ -125,8 +129,19 @@ const TABS_M: f64 = 10.0;
 const DEPTH: u8 = 4;
 /// the side list's rows
 const SIDE_RH: f64 = 46.0;
+/// Open (Enter) on several items opens this many at most
+const OPEN_MAX: usize = 15;
+
+/// the start page's drive cards: their width; the total's and the free room's colors, the bar's empty part
+const CARD_W: f64 = 292.0;
+const TOTAL_C: u32 = 0xFFE6E9ED;
+const FREE_C: u32 = 0xFF6FB7F2;
+const FREE_TRACK: u32 = 0xFF26303B;
 
 const SEL_BG: u32 = 0xFF1C3148;
+const SEL_HOT_BG: u32 = 0xFF213955;
+/// the focused row's frame when several are picked
+const FOCUS_EDGE: u32 = 0xFF3F6E9E;
 /// "Link to ..." after a link's name, and its icon
 const LINK_TO: u32 = 0xFF8FB4D9;
 const HOT_BG: u32 = 0xFF242A31;
@@ -141,7 +156,7 @@ pub struct DriveCard {
     title: String,
     total: u64,
     free: u64,
-    /// a drive inside this PC (Whole PC scans these)
+    /// a drive inside this PC (My Computer scans these)
     fixed: bool,
     group: DriveGroup,
 }
@@ -178,7 +193,7 @@ pub struct Known {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PlaceKind {
-    /// This PC: every drive inside it
+    /// My Computer: every drive inside it
     Pc,
     Drive,
     /// Desktop, Documents...: index into `known`
@@ -186,11 +201,11 @@ enum PlaceKind {
     Folder,
 }
 
-/// A line of the start page's places pane, as Explorer's own pane: This PC and its drives, the folders in them (each
+/// A line of the start page's places pane, as Explorer's own pane: My Computer and its drives, the folders in them (each
 /// opened with its arrow), the user's own folders. A click scans it.
 struct Place {
     label: String,
-    /// empty: This PC
+    /// empty: My Computer
     path: WString,
     kind: PlaceKind,
     depth: u16,
@@ -292,7 +307,14 @@ pub struct SizeupContent {
     drives: Option<Vec<DriveCard>>,
     // what the tree shows
     open: HashSet<u32>,
+    /// the item the keys move from and the rings show (Explorer's focus)
     sel: Option<Item>,
+    /// what is picked (a click: one; Ctrl+click adds or takes away; Shift+click: from the anchor to it)
+    marked: HashSet<Item>,
+    /// where a Shift+click or Shift+arrow range starts
+    anchor: Option<Item>,
+    /// what the items picked take together, and what it was worked out for
+    picked_sum: Option<((usize, u64, u64, bool), u64)>,
     sort: SortBy,
     desc: bool,
     on_disk: bool,
@@ -338,8 +360,9 @@ pub struct SizeupContent {
     admin_run: Option<(Arc<Scan>, Vec<u32>, Arc<Mutex<Vec<(usize, Result<Tree, String>)>>>)>,
     /// the links shown and where they lead, each read once (path -> the link; None: it couldn't be read)
     links: HashMap<String, Option<LinkInfo>>,
-    /// what this window moved to the Recycle Bin in this scan, the last on top: Undo (Ctrl+Z) puts it back
-    undo: Vec<Undo>,
+    /// what this window moved to the Recycle Bin in this scan, each delete's items together, the last on top: Undo
+    /// (Ctrl+Z) puts the last delete's back
+    undo: Vec<Vec<Undo>>,
     /// the last delete went to the Recycle Bin (or an Undo ran): "Undo" is offered beside the note
     undo_offer: bool,
     // ---- the layout (kept in the settings)
@@ -356,9 +379,12 @@ pub struct SizeupContent {
     /// the title the window has now (Choppy / Chopping Trees / Trees Chopped)
     title: String,
     // ---- the start page
+    /// My Computer takes in the network and cloud drives too; the drives' percent is what is free (else used)
+    all_drives: bool,
+    free_pct: bool,
     known: Vec<Known>,
     places: Vec<Place>,
-    /// the places opened (lower-case paths; "" = This PC), kept when the drives change
+    /// the places opened (lower-case paths; "" = My Computer), kept when the drives change
     place_open: HashSet<String>,
     places_top: f64,
     places_grab: Option<f64>,
@@ -457,7 +483,13 @@ struct Deleting {
 impl SizeupContent {
     fn new() -> SizeupContent {
         let l = Layout::saved();
+        let (all_drives, free_pct) = {
+            let s = Settings::current();
+            (s.trees_all_drives, s.trees_free_pct)
+        };
         SizeupContent {
+            all_drives,
+            free_pct,
             side_frac: l.side,
             rings_frac: l.rings,
             places_w: l.places,
@@ -481,6 +513,9 @@ impl SizeupContent {
             drives: None,
             open: HashSet::new(),
             sel: None,
+            marked: HashSet::new(),
+            anchor: None,
+            picked_sum: None,
             sort: SortBy::Size,
             desc: false,
             on_disk: false,
@@ -518,7 +553,7 @@ impl SizeupContent {
 
     // ================= scanning =================
 
-    /// Scans these places (several drives = "This PC" above them).
+    /// Scans these places (several drives = "My Computer" above them).
     pub fn start(&mut self, h: &mut Host, roots: Vec<WString>) {
         if roots.is_empty() {
             return;
@@ -531,7 +566,7 @@ impl SizeupContent {
         self.scan = Some(s);
         self.open.clear();
         self.open.insert(0);
-        self.sel = Some(Item::Dir(0));
+        self.select_only(Item::Dir(0));
         self.top = 0.0;
         self.side_top = 0.0;
         self.km = KindMap::default();
@@ -589,7 +624,7 @@ impl SizeupContent {
     fn root_text(&self) -> String {
         match &self.scan {
             Some(s) if s.roots.len() == 1 => crate::engine::paths::to_short(&s.roots[0]).to_string_lossy(),
-            Some(_) => "This PC".into(),
+            Some(_) => "My Computer".into(),
             None => String::new(),
         }
     }
@@ -616,12 +651,12 @@ impl SizeupContent {
 
     // ================= the places pane =================
 
-    /// "" for This PC, else the lower-case path: what stays open when the places are made again.
+    /// "" for My Computer, else the lower-case path: what stays open when the places are made again.
     fn place_key(p: &WString) -> String {
         p.to_string_lossy().trim_end_matches('\\').to_lowercase()
     }
 
-    /// The places again (the drives were looked at): This PC with its drives, the user's own folders. What was open
+    /// The places again (the drives were looked at): My Computer with its drives, the user's own folders. What was open
     /// stays open (its folders are listed again).
     fn make_places(&mut self, h: &mut Host) {
         self.places.clear();
@@ -636,7 +671,7 @@ impl SizeupContent {
             hidden: false,
             gap,
         };
-        let mut pc = place("This PC".into(), WString::new(), PlaceKind::Pc, 0, false, &self.place_open);
+        let mut pc = place("My Computer".into(), WString::new(), PlaceKind::Pc, 0, false, &self.place_open);
         // the drives right after it
         pc.kids = Some((1..=self.drives.as_ref().map_or(0, |d| d.len())).collect());
         self.places.push(pc);
@@ -744,11 +779,11 @@ impl SizeupContent {
         }
     }
 
-    /// A place clicked: it is scanned (This PC: every drive inside it).
+    /// A place clicked: it is scanned (My Computer: every drive inside it).
     fn scan_place(&mut self, h: &mut Host, i: usize) {
         let Some(p) = self.places.get(i) else { return };
         let roots: Vec<WString> = match p.kind {
-            PlaceKind::Pc => self.drives.iter().flatten().filter(|d| d.fixed).map(|d| d.root.clone()).collect(),
+            PlaceKind::Pc => self.computer_drives().iter().map(|d| d.root.clone()).collect(),
             _ => vec![p.path.clone()],
         };
         if !roots.is_empty() {
@@ -772,6 +807,138 @@ impl SizeupContent {
         }
         self.rows_key = Some(key);
         self.rows = view::rows(t, 0, &self.open, self.sort, self.desc, self.on_disk);
+        // what went out of view (its folder closed, deleted) is no longer picked: a delete never takes what can't be seen
+        if !self.marked.is_empty() {
+            let shown: HashSet<Item> = self.rows.iter().map(|r| r.item).collect();
+            self.marked.retain(|it| shown.contains(it));
+        }
+    }
+
+    /// Picks only this item (a plain click, the arrows, the rings): a Shift range starts from it.
+    fn select_only(&mut self, it: Item) {
+        self.sel = Some(it);
+        self.marked.clear();
+        self.marked.insert(it);
+        self.anchor = Some(it);
+    }
+
+    /// Ctrl+click: the item is picked too, or no longer picked.
+    fn toggle_mark(&mut self, it: Item) {
+        if !self.marked.remove(&it) {
+            self.marked.insert(it);
+        }
+        self.sel = Some(it);
+        self.anchor = Some(it);
+    }
+
+    /// Shift+click / Shift+arrow: the rows from the anchor to row `i` are picked (with Ctrl: added to what is picked).
+    fn select_range(&mut self, i: usize, add: bool) {
+        let Some(it) = self.rows.get(i).map(|r| r.item) else { return };
+        let a = match self.anchor.and_then(|a| self.rows.iter().position(|r| r.item == a)) {
+            Some(a) => a,
+            None => {
+                self.anchor = Some(it);
+                i
+            }
+        };
+        if !add {
+            self.marked.clear();
+        }
+        let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+        for r in &self.rows[lo..=hi] {
+            if !matches!(r.item, Item::Files(_)) {
+                self.marked.insert(r.item);
+            }
+        }
+        self.sel = Some(it);
+    }
+
+    /// A press on row `i`, as in Explorer: alone, only it is picked; with Ctrl it is picked too (or no longer); with
+    /// Shift, the rows from the anchor to it (Ctrl+Shift: added). On its arrow the folder opens or closes, and what is
+    /// picked stays when several are (or a key is held).
+    fn row_click(&mut self, i: usize, ctrl: bool, shift: bool, on_arrow: bool) {
+        let Some(r) = self.rows.get(i).copied() else { return };
+        if on_arrow {
+            if let Item::Dir(d) = r.item {
+                self.toggle(d);
+            }
+            if !(ctrl || shift || self.marked.len() > 1) {
+                self.select_only(r.item);
+            }
+        } else if shift {
+            self.select_range(i, ctrl);
+        } else if ctrl {
+            self.toggle_mark(r.item);
+        } else {
+            self.select_only(r.item);
+        }
+    }
+
+    /// Ctrl+A: every row under the place scanned (not the place itself, which can't be deleted).
+    fn select_all(&mut self) {
+        self.marked = self.rows.iter().map(|r| r.item).filter(|it| !matches!(it, Item::Files(_) | Item::Dir(0))).collect();
+        if self.marked.is_empty()
+            && let Some(r) = self.rows.first()
+        {
+            self.marked.insert(r.item);
+        }
+    }
+
+    /// What the items picked take together (an item inside a folder also picked counted once), kept until they or
+    /// the tree change.
+    fn picked_size(&mut self, t: &Tree) -> u64 {
+        let mut mix = 0u64;
+        for it in &self.marked {
+            let (k, v) = match *it {
+                Item::Dir(d) => (1u64, d as u64),
+                Item::File(f) => (2, f as u64),
+                Item::Files(d) => (3, d as u64),
+            };
+            mix ^= (v ^ (k << 60)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+        }
+        let key = (self.marked.len(), mix, t.generation, self.on_disk);
+        if let Some((k, v)) = self.picked_sum
+            && k == key
+        {
+            return v;
+        }
+        let dirs: HashSet<u32> = self.marked.iter().filter_map(|it| if let Item::Dir(d) = it { Some(*d) } else { None }).collect();
+        let mut sum = 0u64;
+        for &it in &self.marked {
+            if !view::alive(t, it) {
+                continue;
+            }
+            let p = view::parent_of(t, it);
+            if p != tree::NONE && t.ancestors(p).any(|a| dirs.contains(&a)) {
+                continue;
+            }
+            sum += match it {
+                Item::Dir(d) => view::amount(&t.dirs[d as usize].total, self.on_disk),
+                Item::File(f) => {
+                    let x = &t.files[f as usize];
+                    if self.on_disk { x.alloc } else { x.size }
+                }
+                Item::Files(_) => 0,
+            };
+        }
+        self.picked_sum = Some((key, sum));
+        sum
+    }
+
+    /// What is picked, in the tree's order.
+    fn picked(&self) -> Vec<Item> {
+        let mut out: Vec<Item> = self.rows.iter().map(|r| r.item).filter(|it| self.marked.contains(it)).collect();
+        if out.len() < self.marked.len() {
+            let seen: HashSet<Item> = out.iter().copied().collect();
+            out.extend(self.marked.iter().filter(|it| !seen.contains(it)).copied());
+        }
+        out
+    }
+
+    /// What the keys and the menu key act on: what is picked, or the focused item when nothing is.
+    fn acted_on(&self) -> Vec<Item> {
+        let p = self.picked();
+        if p.is_empty() { self.sel.into_iter().collect() } else { p }
     }
 
     fn ensure_rings(&mut self, t: &Tree, center: u32) {
@@ -832,7 +999,7 @@ impl SizeupContent {
                 self.open.insert(a);
             }
         }
-        self.sel = Some(it);
+        self.select_only(it);
         self.ver += 1;
         self.reveal = true;
     }
@@ -951,66 +1118,43 @@ impl SizeupContent {
 
     // ---------- the start page ----------
 
-    /// The start page: the places pane down the left (This PC, its drives, the folders in them, the user's own
+    /// The start page: the places pane down the left (My Computer, its drives, the folders in them, the user's own
     /// folders), the drives as cards on the right.
     fn start_page(&mut self, ui: &UiState) -> El {
-        let card = |id: u32, glyph: &str, title: String, sub: String, bar: Option<f64>| -> El {
-            let hot = ui.is_hot(id);
-            let mut g = grid(&[Len::Px(40.0), Len::Star(1.0)], &[Len::Auto, Len::Auto, Len::Auto])
-                .child(text(glyph, icons(22.0), if hot { ACCENT_TEXT } else { 0xFFAEB6C2 }).top().m(0.0, 2.0, 0.0, 0.0))
-                .child(text(title, sf(14.5, SEMI), TEXT).trimmed().col(1));
-            if let Some(f) = bar {
-                let c = if f > 0.9 { WARN } else { ACCENT };
-                g.push(
-                    draw((0.0, 0.0), move |cv, r| {
-                        cv.fill_round(r, 3.0, TRACK);
-                        if f > 0.0 {
-                            cv.fill_round(Rect::new(r.x, r.y, (r.w * f).max(6.0), r.h), 3.0, c);
-                        }
-                    })
-                    .h(6.0)
-                    .cell(1, 1)
-                    .m(0.0, 9.0, 0.0, 7.0),
-                );
-            }
-            g.push(text(sub, sf(12.5, NORMAL), DIM).trimmed().cell(2, 1).m(0.0, if bar.is_some() { 0.0 } else { 6.0 }, 0.0, 0.0));
-            border(Some(Fill::Solid(if hot { 0xFF1D2229 } else { CARD })), Some(if hot { 0xFF3D4652 } else { CARD_BORDER }), 1.0, 10.0, Th::new(14.0, 14.0, 16.0, 14.0))
-                .w(292.0)
-                .m(0.0, 0.0, 14.0, 14.0)
-                .id(id)
-                .hand()
-                .child(g)
-        };
+        let free_pct = self.free_pct;
         // the drives in their groups: this PC's disks, the network's, the cloud's (each card keeps its place in the list)
         let mut groups = [(DriveGroup::Local, "DRIVES", wrap(), 0), (DriveGroup::Network, "NETWORK DRIVES", wrap(), 0), (DriveGroup::Cloud, "CLOUD DRIVES", wrap(), 0)];
-        let mut fixed_used = 0u64;
-        let mut fixed_names = Vec::new();
         if let Some(list) = &self.drives {
             for (i, d) in list.iter().enumerate() {
                 let used = d.total.saturating_sub(d.free);
-                if d.fixed {
-                    fixed_used += used;
-                    fixed_names.push(d.root.to_string_lossy().trim_end_matches('\\').to_string());
-                }
-                let f = if d.total > 0 { used as f64 / d.total as f64 } else { 0.0 };
-                let sub = if d.total > 0 {
-                    format!("{} used of {}  ·  {} free", format::size(used as i64), format::size(d.total as i64), format::size(d.free as i64))
-                } else {
-                    "Not ready".into()
-                };
                 if let Some(g) = groups.iter_mut().find(|g| g.0 == d.group) {
-                    g.2.push(card(DRIVE + i as u32, d.group.glyph(), d.title.clone(), sub, Some(f)));
+                    g.2.push(drive_card(ui, DRIVE + i as u32, d.group.glyph(), d.title.clone(), String::new(), used, d.total, free_pct, CARD_W).tip(d.root.to_string_lossy()));
                     g.3 += 1;
                 }
             }
         }
-        let whole_sub = match fixed_names.len() {
-            0 => "Every drive inside this PC".to_string(),
-            1 => format!("{}  ·  {} used", fixed_names[0], format::size(fixed_used as i64)),
-            n => format!("{} and {} together  ·  {} used", fixed_names[..n - 1].join(", "), fixed_names[n - 1], format::size(fixed_used as i64)),
+        // My Computer: its drives together (their letters beside its name), two cards wide, its settings beside it
+        let mine = self.computer_drives();
+        let letters: Vec<String> = mine.iter().map(|d| d.root.to_string_lossy().trim_end_matches('\\').to_string()).collect();
+        let total: u64 = mine.iter().map(|d| d.total).sum();
+        let used: u64 = mine.iter().map(|d| d.total.saturating_sub(d.free)).sum();
+        let tip = if self.all_drives { "Scans every drive: this PC's disks, the network drives and the cloud drives" } else { "Scans every drive inside this PC" };
+        // two cards wide where three cards fit in a row (the settings in the third place); else as wide as leaves the
+        // settings room beside it; in a narrow window the settings go under it
+        let avail = if self.win_size.0 > 0.0 { self.win_size.0 - 2.0 - SPLIT - self.places_width() - 32.0 - 22.0 } else { 3.0 * (CARD_W + 14.0) };
+        let beside = avail - (CARD_W + 14.0) - 14.0 - 2.0;
+        let top = if beside >= CARD_W {
+            let wide = beside.min(2.0 * CARD_W + 14.0);
+            let computer = drive_card(ui, WHOLE, "\u{E977}", "My Computer".into(), letters.join("  "), used, total, free_pct, wide).tip(tip);
+            // one row: the settings as tall as the card
+            grid(&[Len::Px(wide + 14.0), Len::Px(CARD_W + 14.0)], &[]).child(computer).child(self.page_settings(ui).col(1))
+        } else {
+            let wide = (avail - 14.0 - 2.0).clamp(CARD_W, 2.0 * CARD_W + 14.0);
+            let computer = drive_card(ui, WHOLE, "\u{E977}", "My Computer".into(), letters.join("  "), used, total, free_pct, wide).tip(tip);
+            vstack().child(computer.left()).child(self.page_settings(ui).left())
         };
-        // the whole PC first, above its drives; room below for the Choose a folder button in the corner
-        let mut page = vstack().m(32.0, 10.0, 22.0, 120.0).child(wrap().child(card(WHOLE, "\u{E977}", "Whole PC".into(), whole_sub, None)));
+        // My Computer first, above its drives; room below for the Choose a folder button in the corner
+        let mut page = vstack().m(32.0, 10.0, 22.0, 120.0).child(top);
         if self.drives.is_none() {
             page.push(text("DRIVES", T_CAP, LABEL).m(0.0, 10.0, 0.0, 10.0));
             page.push(text("Looking at the drives...", sf(14.0, NORMAL), FAINT).m(0.0, 0.0, 0.0, 14.0));
@@ -1056,6 +1200,39 @@ impl SizeupContent {
             .child(self.places_pane(ui))
             .child(divider(ui, SPLIT_PLACES, true).col(1))
             .child(right.col(2))
+    }
+
+    /// What My Computer scans: the disks inside this PC, and (its switch on) the network and cloud drives that answer.
+    fn computer_drives(&self) -> Vec<&DriveCard> {
+        self.drives.iter().flatten().filter(|d| d.fixed || (self.all_drives && d.group != DriveGroup::Local && d.total > 0)).collect()
+    }
+
+    /// The start page's own settings, beside My Computer: whether My Computer takes in the network and cloud drives,
+    /// and what the drives' percent shows. Kept in the settings.
+    fn page_settings(&self, ui: &UiState) -> El {
+        let label = |icon: El, s: &str| hstack().child(icon.size(16.0, 16.0).vcenter().m(0.0, 0.0, 10.0, 0.0)).child(text(s, sf(13.0, NORMAL), TEXT2).vcenter());
+        let all = toggle(ui, ALL_DRIVES, self.all_drives, Some(label(text("\u{E753}", icons(14.0), FAINT).center(), "Include network & cloud"))).tip(
+            "My Computer scans the network and cloud drives too (when they answer). Off: only the drives inside this PC.",
+        );
+        let pct = grid(&[Len::Star(1.0), Len::Auto], &[])
+            .m(0.0, 10.0, 0.0, 0.0)
+            .child(label(text("%", sf(14.0, SEMI), FAINT).center(), "Percent shows").vcenter())
+            .child(
+                border(Some(Fill::Solid(0xFF1E2228)), Some(0xFF333A43), 1.0, 8.0, Th::all(2.0))
+                    .col(1)
+                    .child(
+                        hstack()
+                            .child(Self::small_tab(ui, PCT_USED, !self.free_pct, "Used", "The percent beside each drive is how much of it is used"))
+                            .child(Self::small_tab(ui, PCT_FREE, self.free_pct, "Free", "The percent beside each drive is how much of it is free")),
+                    ),
+            );
+        border(None, Some(CARD_BORDER), 1.0, 10.0, Th::new(16.0, 12.0, 14.0, 12.0)).w(CARD_W).m(0.0, 0.0, 14.0, 14.0).child(vstack().vcenter().child(all).child(pct))
+    }
+
+    fn small_tab(ui: &UiState, id: u32, on: bool, label: &str, tip: &str) -> El {
+        let hot = ui.is_hot(id);
+        let (bg, fg) = if on { (Some(Fill::Solid(0xFF333A44)), TEXT) } else { (hot.then_some(Fill::Solid(0xFF262B32)), if hot { TEXT2 } else { DIM }) };
+        border(bg, None, 0.0, 6.0, Th::new(11.0, 3.0, 11.0, 4.0)).id(id).hand().tip(tip).child(text(label, sf(12.5, if on { SEMI } else { NORMAL }), fg))
     }
 
     /// The places pane, top to bottom of the window: Choppy's name on top (the title bar), then the places.
@@ -1120,7 +1297,7 @@ impl SizeupContent {
             g.push(text("Scan", sf(12.5, SEMI), ACCENT_TEXT).vcenter().m(8.0, 0.0, 10.0, 0.0).col(4));
         }
         let tip = match p.kind {
-            PlaceKind::Pc => "Every drive inside this PC".to_string(),
+            PlaceKind::Pc => if self.all_drives { "Every drive: this PC's disks, the network drives and the cloud drives" } else { "Every drive inside this PC" }.to_string(),
             _ => p.path.to_string_lossy(),
         };
         border(hot.then_some(Fill::Solid(HOT_BG)), None, 0.0, 6.0, Th::default()).h(PLACE_RH).id(id).hand().tip(tip).child(g)
@@ -1171,6 +1348,16 @@ impl SizeupContent {
                 .child(Self::tab(ui, SIZE_TAB, !self.on_disk, "Size", "The files' sizes"))
                 .child(Self::tab(ui, DISK_TAB, self.on_disk, "On disk", "The room the files take on the disk (compressed files take less, files kept only online take none)")),
         );
+        // several picked: how many and how big together, as Explorer's status bar
+        if self.marked.len() > 1 {
+            let bytes = self.picked_size(&t);
+            status.push(
+                text(format!("{} picked  ·  {}", format::count(self.marked.len() as i64), format::size(bytes as i64)), sf(13.5, SEMI), ACCENT_TEXT)
+                    .vcenter()
+                    .m(0.0, 0.0, 18.0, 0.0)
+                    .tip("Ctrl+click picks or drops one more, Shift+click picks a run of rows, Ctrl+A picks them all"),
+            );
+        }
         let held_reading = self.held.as_ref().filter(|x| x.run.is_some()).map(|x| x.reading);
         let admin_reading = self.admin_run.as_ref().filter(|r| Arc::ptr_eq(&r.0, s)).map(|r| r.1.len());
         if let Some(n) = admin_reading {
@@ -1239,7 +1426,7 @@ impl SizeupContent {
                 status.push(text(G_CHECK, icons(12.0), GOOD).vcenter().m(0.0, 1.0, 6.0, 0.0));
                 status.push(text(n.clone(), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 16.0, 0.0));
                 if self.undo_offer
-                    && let Some(u) = self.undo.last()
+                    && let Some(what) = self.undo_what()
                 {
                     let hot = ui.is_hot(UNDO);
                     status.push(
@@ -1248,7 +1435,7 @@ impl SizeupContent {
                             .id(UNDO)
                             .hand()
                             .m(0.0, 0.0, 18.0, 0.0)
-                            .tip(format!("Brings {} back from the Recycle Bin (Ctrl+Z)", u.name)),
+                            .tip(format!("Brings {what} back from the Recycle Bin (Ctrl+Z)")),
                     );
                 }
             }
@@ -1355,7 +1542,7 @@ impl SizeupContent {
         border(bg, None, 0.0, 6.0, Th::new(12.0, 5.0, 12.0, 6.0)).id(id).hand().tip(tip).child(text(label, sf(13.0, if on { SEMI } else { NORMAL }), fg))
     }
 
-    /// A drive's top folder ("C:\"): the scan's root, or one of the drives under "This PC".
+    /// A drive's top folder ("C:\"): the scan's root, or one of the drives under "My Computer".
     fn is_drive(t: &Tree, d: u32) -> bool {
         let name = t.name(t.dirs[d as usize].name);
         let parent = t.dirs[d as usize].parent;
@@ -1365,7 +1552,9 @@ impl SizeupContent {
 
     fn row_el(&self, ui: &UiState, t: &Tree, i: usize, r: Row) -> El {
         let id = ROW + i as u32;
-        let picked = self.sel == Some(r.item);
+        let picked = self.marked.contains(&r.item);
+        // among several picked (or none), the row the keys move from has a thin frame, as in Explorer
+        let focus = self.sel == Some(r.item) && (self.marked.len() > 1 || !picked);
         let hot = ui.is_hot(id);
         let lead = 8.0 + r.depth as f64 * INDENT;
         // a link: where it leads (after its name), and what that means (its tip)
@@ -1467,13 +1656,13 @@ impl SizeupContent {
             .child(text(files, sf(13.0, NORMAL), DIM).right().vcenter().m(0.0, 0.0, 12.0, 0.0).col(3).shown(w_files > 0.0))
             .child(text(modified, sf(12.5, NORMAL), FAINT).vcenter().m(10.0, 0.0, 0.0, 0.0).col(4).shown(w_mod > 0.0));
         let bg = if picked {
-            Some(Fill::Solid(SEL_BG))
+            Some(Fill::Solid(if hot { SEL_HOT_BG } else { SEL_BG }))
         } else if hot {
             Some(Fill::Solid(HOT_BG))
         } else {
             None
         };
-        border(bg, None, 0.0, 5.0, Th::default()).h(RH).id(id).tip_opt(link_to.map(|(_, tip)| tip)).child(g)
+        border(bg, focus.then_some(FOCUS_EDGE), 1.0, 5.0, Th::default()).h(RH).id(id).tip_opt(link_to.map(|(_, tip)| tip)).child(g)
     }
 
     /// The side, top to bottom of the window: the path to the folder in the middle (beside the window's buttons), the
@@ -1662,7 +1851,7 @@ impl SizeupContent {
         let k = self.km.of(file.ext) as usize;
         let name = String::from_utf16_lossy(view::name_of(t, Item::File(fi)));
         let folder = t.path(file.dir).to_string_lossy();
-        let picked = self.sel == Some(Item::File(fi));
+        let picked = self.marked.contains(&Item::File(fi));
         let g = grid(&[Len::Px(22.0), Len::Star(1.0), Len::Auto], &[Len::Auto, Len::Auto])
             .child(ellipse(8.0, 8.0, KINDS.get(k).map(|k| k.color).unwrap_or(FAINT)).center())
             .child(text(name, sf(13.0, SEMI), TEXT).trimmed().vcenter().col(1))
@@ -1721,18 +1910,31 @@ impl SizeupContent {
     }
 
     fn pick_row(&mut self, i: usize) {
-        if let Some(r) = self.rows.get(i) {
-            self.sel = Some(r.item);
+        if let Some(r) = self.rows.get(i).copied() {
+            self.select_only(r.item);
             self.reveal = true;
         }
     }
 
-    /// The right-click menu for an item.
-    fn menu(&mut self, h: &mut Host, it: Item) {
-        let it = match it {
-            Item::Files(d) => Item::Dir(d),
-            x => x,
-        };
+    /// The paths of these items (those that have one).
+    fn paths_of(&self, items: &[Item]) -> Vec<WString> {
+        items.iter().filter_map(|&it| self.item_path(it)).collect()
+    }
+
+    /// The right-click menu for these items (one, or several picked).
+    fn menu(&mut self, h: &mut Host, items: Vec<Item>) {
+        let items: Vec<Item> = items
+            .into_iter()
+            .map(|it| match it {
+                Item::Files(d) => Item::Dir(d),
+                x => x,
+            })
+            .collect();
+        let Some(&it) = items.first() else { return };
+        if items.len() > 1 {
+            self.menu_many(h, items);
+            return;
+        }
         let has_path = self.item_path(it).is_some();
         let file = matches!(it, Item::File(_));
         let can_delete = has_path && self.can_delete(it);
@@ -1751,32 +1953,72 @@ impl SizeupContent {
             MenuItem::new(M_RESCAN, G_REFRESH, "Rescan", "F5").enabled(self.deleting.is_none()),
         ];
         let w = h.win;
-        popup_menu::show(w, items, move |id| crate::app::with_sizeup(move |c, h| c.menu_pick(h, it, id)));
+        popup_menu::show(w, items, move |id| crate::app::with_sizeup(move |c, h| c.menu_pick(h, vec![it], id)));
     }
 
-    fn menu_pick(&mut self, h: &mut Host, it: Item, id: u32) {
+    /// The menu of several items picked: what can be done to all of them together.
+    fn menu_many(&mut self, h: &mut Host, items: Vec<Item>) {
+        let n = items.len();
+        let all_paths = self.paths_of(&items).len() == n;
+        let can_delete = all_paths && items.iter().all(|&it| self.can_delete(it));
+        let list = vec![
+            MenuItem::new(M_OPEN, "\u{E8E5}", format!("Open all {n}"), "Enter").enabled(all_paths && n <= OPEN_MAX),
+            MenuItem::new(M_SHOW, "\u{ED25}", "Show in Explorer", "").enabled(all_paths),
+            MenuItem::new(M_PROPS, "\u{E946}", "Properties", "").enabled(all_paths),
+            MenuItem::new(M_COPY, "\u{E8C8}", "Copy paths", "Ctrl+C").enabled(all_paths),
+            MenuItem::sep(),
+            MenuItem::new(M_DELETE, "\u{E74D}", format!("Delete {n} items"), "Del").enabled(can_delete),
+            MenuItem::new(M_PURGE, "\u{E711}", "Delete permanently...", "Shift+Del").enabled(can_delete),
+            MenuItem::new(M_FORCE, "\u{E7BA}", "Force delete...", "").danger().enabled(can_delete),
+            MenuItem::sep(),
+            MenuItem::new(M_RESCAN, G_REFRESH, "Rescan", "F5").enabled(self.deleting.is_none()),
+        ];
+        let w = h.win;
+        popup_menu::show(w, list, move |id| crate::app::with_sizeup(move |c, h| c.menu_pick(h, items, id)));
+    }
+
+    /// Opens these items (files in their programs, folders in Explorer): a few at a time at most.
+    fn open_items(&mut self, items: &[Item]) {
+        if items.len() <= OPEN_MAX {
+            for &it in items {
+                self.open_item(it);
+            }
+        }
+    }
+
+    fn copy_paths(&self, items: &[Item]) {
+        let paths: Vec<String> = self.paths_of(items).iter().map(|p| p.to_string_lossy()).collect();
+        if !paths.is_empty() {
+            win::set_clipboard_text(&paths.join("\r\n"));
+        }
+    }
+
+    fn menu_pick(&mut self, h: &mut Host, items: Vec<Item>, id: u32) {
+        let Some(&it) = items.first() else { return };
         match id {
-            M_OPEN => self.open_item(it),
+            M_OPEN => self.open_items(&items),
             M_SHOW => {
-                if let Some(p) = self.item_path(it) {
-                    crate::sys::show_in_explorer(&p);
+                let paths = self.paths_of(&items);
+                if paths.len() == 1 {
+                    crate::sys::show_in_explorer(&paths[0]);
+                } else if !paths.is_empty() {
+                    crate::sys::show_many_in_explorer(&paths);
                 }
             }
             M_PROPS => {
-                if let Some(p) = self.item_path(it) {
-                    crate::sys::properties(h.win.raw(), &p);
+                let paths = self.paths_of(&items);
+                if paths.len() == 1 {
+                    crate::sys::properties(h.win.raw(), &paths[0]);
+                } else if !paths.is_empty() {
+                    crate::sys::properties_of_many(h.win.raw(), &paths);
                 }
             }
-            M_COPY => {
-                if let Some(p) = self.item_path(it) {
-                    win::set_clipboard_text(&p.to_string_lossy());
-                }
-            }
+            M_COPY => self.copy_paths(&items),
             M_RESCAN => self.rescan(h),
-            M_DELETE => self.ask_delete(h, it, Way::Recycle),
-            M_PURGE => self.ask_delete(h, it, Way::Permanent),
-            M_FORCE => self.ask_delete(h, it, Way::Force),
-            M_RESCAN_HERE => self.begin(h, it, Way::Rescan),
+            M_DELETE => self.ask_delete(h, items, Way::Recycle),
+            M_PURGE => self.ask_delete(h, items, Way::Permanent),
+            M_FORCE => self.ask_delete(h, items, Way::Force),
+            M_RESCAN_HERE => self.begin(h, vec![it], Way::Rescan),
             _ => {}
         }
         h.invalidate();
@@ -1795,12 +2037,40 @@ impl SizeupContent {
         }
     }
 
-    /// Asks first (what it is, how big, what the way of deleting means), then deletes.
-    fn ask_delete(&mut self, h: &mut Host, it: Item, way: Way) {
-        let it = match it {
-            Item::Files(d) => Item::Dir(d),
-            x => x,
-        };
+    /// What a delete of these items takes: folders' own files, links' own folders; an item inside another one picked
+    /// goes with it (left out); the same item once.
+    fn to_delete(&self, items: Vec<Item>) -> Vec<Item> {
+        let items: Vec<Item> = items
+            .into_iter()
+            .map(|it| match it {
+                Item::Files(d) => Item::Dir(d),
+                x => x,
+            })
+            .collect();
+        let dirs: HashSet<u32> = items.iter().filter_map(|it| if let Item::Dir(d) = it { Some(*d) } else { None }).collect();
+        self.with_tree(|t| {
+            let mut seen = HashSet::new();
+            items
+                .into_iter()
+                .filter(|&it| view::alive(t, it))
+                .filter(|&it| {
+                    let p = view::parent_of(t, it);
+                    p == tree::NONE || !t.ancestors(p).any(|a| dirs.contains(&a))
+                })
+                .filter(|&it| seen.insert(it))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Asks first (what it is, how big, what the way of deleting means), then deletes. Several items: asked once.
+    fn ask_delete(&mut self, h: &mut Host, items: Vec<Item>, way: Way) {
+        let items = self.to_delete(items);
+        if items.len() > 1 {
+            self.ask_delete_many(h, items, way);
+            return;
+        }
+        let Some(&it) = items.first() else { return };
         if !self.can_delete(it) {
             return;
         }
@@ -1857,59 +2127,193 @@ impl SizeupContent {
         };
         dialogs::ask(Some(h.win), title, &text, yes, "Cancel", move |ok| {
             if ok {
-                crate::app::with_sizeup(move |c, h| c.begin(h, it, way));
+                crate::app::with_sizeup(move |c, h| c.begin(h, vec![it], way));
             }
         });
     }
 
-    /// Starts a delete (asked already) or the rescan of one folder.
-    fn begin(&mut self, h: &mut Host, it: Item, way: Way) {
-        let it = match it {
-            Item::Files(d) => Item::Dir(d),
-            x => x,
-        };
-        let ok = if way == Way::Rescan {
-            self.deleting.is_none() && self.scan.as_ref().is_some_and(|s| s.done()) && matches!(it, Item::Dir(_))
-        } else {
-            self.can_delete(it)
-        };
-        let (Some(s), Some(path)) = (self.scan.clone(), self.item_path(it)) else { return };
-        if !ok {
+    /// Asks once for several items (the first few by name with their sizes, all of them together), then deletes them.
+    fn ask_delete_many(&mut self, h: &mut Host, items: Vec<Item>, way: Way) {
+        if !items.iter().all(|&it| self.can_delete(it)) {
             return;
         }
-        let target = delete::Target { path: path.to_string_lossy(), dir: matches!(it, Item::Dir(_)) };
-        let run = delete::Run::start(way, vec![target], h.win.raw());
-        self.deleting = Some(Deleting { run, scan: s, items: vec![it] });
+        let paths: Vec<String> = self.paths_of(&items).iter().map(|p| p.to_string_lossy()).collect();
+        if paths.len() != items.len() {
+            return;
+        }
+        let Some((names, lines, total, files, dirs, links)) = self.with_tree(|t| {
+            let (mut total, mut files, mut dirs, mut links) = (0u64, 0u64, 0u64, 0usize);
+            let mut names = Vec::new();
+            let mut lines = Vec::new();
+            for (k, &it) in items.iter().enumerate() {
+                let name = String::from_utf16_lossy(view::name_of(t, it));
+                let size = match it {
+                    Item::Dir(d) if t.dirs[d as usize].flags & tree::LINK != 0 => {
+                        links += 1;
+                        dirs += 1;
+                        None
+                    }
+                    Item::Dir(d) => {
+                        let s = &t.dirs[d as usize].total;
+                        files += s.files;
+                        dirs += s.dirs + 1;
+                        total += s.bytes;
+                        Some(s.bytes)
+                    }
+                    Item::File(f) => {
+                        let v = t.files[f as usize].size;
+                        files += 1;
+                        total += v;
+                        Some(v)
+                    }
+                    Item::Files(_) => None,
+                };
+                if k < 6 {
+                    lines.push(match size {
+                        Some(v) => format!("{name}  ·  {}", format::size(v as i64)),
+                        None => format!("{name}  ·  link"),
+                    });
+                }
+                names.push(name);
+            }
+            (names, lines, total, files, dirs, links)
+        }) else {
+            return;
+        };
+        let n = items.len();
+        let blocked: Vec<String> = paths.iter().zip(&names).filter_map(|(p, name)| force::blocked(p).map(|why| format!("{name} is {why}."))).collect();
+        if !blocked.is_empty() {
+            dialogs::show(Some(h.win), "Chopping Trees won't delete these", &blocked.join("\n"), "OK", None, |_| {});
+            return;
+        }
+        let mut warns: Vec<String> = Vec::new();
+        for w in paths.iter().filter_map(|p| force::warning(p)) {
+            let w = w.to_string();
+            if !warns.contains(&w) {
+                warns.push(w);
+            }
+        }
+        let warn: String = warns.iter().map(|w| format!("\n\n{w}")).collect();
+        let count = |v: u64, one: &str, many: &str| format!("{} {}", format::count(v as i64), if v == 1 { one } else { many });
+        let mut head = lines.join("\n");
+        if n > lines.len() {
+            head += &format!("\n...and {} more", n - lines.len());
+        }
+        head += &format!("\n\nTogether: {}  ·  {}  ·  {}", format::size(total as i64), count(files, "file", "files"), count(dirs, "folder", "folders"));
+        if links > 0 {
+            head += &format!("\n\n{} among them: only {} goes, never the folder it leads to.", if links == 1 { "A link is" } else { "Links are" }, if links == 1 { "the link" } else { "each link" });
+        }
+        let (title, text, yes) = match way {
+            Way::Recycle => (format!("Move these {n} items to the Recycle Bin?"), format!("{head}{warn}"), "Delete"),
+            Way::Permanent => (
+                format!("Delete these {n} items for good?"),
+                format!("{head}\n\nThey won't go to the Recycle Bin, and this can't be undone. Delete (Del) moves them to the Recycle Bin instead, where Undo can bring them back.{warn}"),
+                "Delete for good",
+            ),
+            _ => (
+                format!("Force delete these {n} items?"),
+                format!(
+                    "{head}\n\nChoppy closes programs running from inside them, takes them over and closes other programs' hold on them. What Windows still holds goes at the next restart. This can't be undone.{}{warn}",
+                    if crate::sys::is_admin() { "" } else { "\n\nWindows asks for an administrator's OK first." }
+                ),
+                "Force delete",
+            ),
+        };
+        dialogs::ask(Some(h.win), &title, &text, yes, "Cancel", move |ok| {
+            if ok {
+                crate::app::with_sizeup(move |c, h| c.begin(h, items, way));
+            }
+        });
+    }
+
+    /// Starts a delete of these items (asked already) or the rescan of one folder.
+    fn begin(&mut self, h: &mut Host, items: Vec<Item>, way: Way) {
+        let items = self.to_delete(items);
+        if items.is_empty() {
+            return;
+        }
+        let ok = if way == Way::Rescan {
+            self.deleting.is_none() && self.scan.as_ref().is_some_and(|s| s.done()) && items.len() == 1 && matches!(items[0], Item::Dir(_))
+        } else {
+            items.iter().all(|&it| self.can_delete(it))
+        };
+        let Some(s) = self.scan.clone() else { return };
+        let paths = self.paths_of(&items);
+        if !ok || paths.len() != items.len() {
+            return;
+        }
+        let targets = items.iter().zip(&paths).map(|(&it, p)| delete::Target { path: p.to_string_lossy(), dir: matches!(it, Item::Dir(_)) }).collect();
+        let run = delete::Run::start(way, targets, h.win.raw());
+        self.deleting = Some(Deleting { run, scan: s, items });
         self.note = None;
         h.win.set_timer(T_TICK, 100);
         h.invalidate();
     }
 
-    /// Undo (Ctrl+Z): the last item this window moved to the Recycle Bin goes back where it was, and into the tree
-    /// as it was.
+    /// Undo (Ctrl+Z): what the last delete moved to the Recycle Bin (one item or several) goes back where it was, and
+    /// into the tree as it was.
     fn undo(&mut self, h: &mut Host) {
         if self.deleting.is_some() || !self.scan.as_ref().is_some_and(|s| s.done()) {
             return;
         }
-        let Some(u) = self.undo.pop() else { return };
-        match bin::restore(&u.binned) {
-            Ok(()) => {
-                let back = self.scan.as_ref().filter(|s| Arc::ptr_eq(s, &u.scan)).is_some_and(|s| lock(&s.tree).put_back(&u.removed));
-                if back {
-                    self.sel = Some(u.item);
-                    self.reveal = true;
+        let Some(batch) = self.undo.pop() else { return };
+        let mut back_items = Vec::new();
+        let mut came: Vec<String> = Vec::new();
+        let mut not_shown = 0;
+        let mut failed: Vec<Undo> = Vec::new();
+        let mut why = Vec::new();
+        // the last taken out goes back first
+        for u in batch.into_iter().rev() {
+            match bin::restore(&u.binned) {
+                Ok(()) => {
+                    came.push(u.name.clone());
+                    let back = self.scan.as_ref().filter(|s| Arc::ptr_eq(s, &u.scan)).is_some_and(|s| lock(&s.tree).put_back(&u.removed));
+                    if back {
+                        back_items.push(u.item);
+                    } else {
+                        not_shown += 1;
+                    }
                 }
-                self.note = Some(if back { format!("{} is back", u.name) } else { format!("{} is back - rescan to see it here", u.name) });
-                self.undo_offer = true;
-                self.ver += 1;
-                self.tick += 1;
-            }
-            Err(why) => {
-                self.note = None;
-                dialogs::show(Some(h.win), "Couldn't bring it back", &why, "OK", None, |_| {});
+                Err(e) => {
+                    why.push(format!("{}: {e}", u.name));
+                    failed.push(u);
+                }
             }
         }
+        // what came back is picked, the first of it focused
+        if let Some(&first) = back_items.last() {
+            self.select_only(first);
+            self.marked.extend(back_items.iter().copied());
+            self.reveal = true;
+        }
+        let came_n = came.len();
+        if came_n > 0 {
+            let what = if came_n == 1 { came[0].clone() } else { format!("{} items", format::count(came_n as i64)) };
+            let came = came_n;
+            let verb = if came == 1 { "is" } else { "are" };
+            self.note = Some(if not_shown > 0 { format!("{what} {verb} back - rescan to see {} here", if came == 1 { "it" } else { "them" }) } else { format!("{what} {verb} back") });
+            self.undo_offer = true;
+            self.ver += 1;
+            self.tick += 1;
+        } else {
+            self.note = None;
+        }
+        if !failed.is_empty() {
+            // still in the Recycle Bin: Undo can try them again
+            failed.reverse();
+            self.undo.push(failed);
+            dialogs::show(Some(h.win), if came_n == 0 { "Couldn't bring it back" } else { "Couldn't bring all of it back" }, &why.join("\n"), "OK", None, |_| {});
+        }
         h.invalidate();
+    }
+
+    /// What Undo brings back, for its tip: the item's name, or how many.
+    fn undo_what(&self) -> Option<String> {
+        let b = self.undo.last()?;
+        Some(match b.as_slice() {
+            [one] => one.name.clone(),
+            many => format!("these {} items", many.len()),
+        })
     }
 
     /// A delete ended: the tree loses what is gone and gets a fresh scan of what is still there; problems are told.
@@ -1940,11 +2344,12 @@ impl SizeupContent {
                 }
             }
             let freed = before.saturating_sub(t.dirs[0].total.bytes);
+            self.marked.retain(|&it| view::alive(&t, it));
             if self.sel.is_none_or(|it| !view::alive(&t, it))
                 && let Some(&p) = parents.first()
                 && p != tree::NONE
             {
-                self.sel = Some(Item::Dir(p));
+                self.select_only(Item::Dir(p));
                 self.reveal = true;
             }
             let gone_any = !went.is_empty() || freed > 0;
@@ -1964,8 +2369,11 @@ impl SizeupContent {
             match way {
                 Way::Rescan => {}
                 Way::Recycle => {
+                    // one Undo brings back all a delete took
                     self.undo_offer = !undone.is_empty();
-                    self.undo.extend(undone);
+                    if !undone.is_empty() {
+                        self.undo.push(undone);
+                    }
                 }
                 // deleted for good: nothing to undo for it
                 _ => self.undo_offer = false,
@@ -2363,15 +2771,24 @@ impl SizeupContent {
         }
     }
 
-    /// Up / Down / Page Up / Page Down / Home / End: the pick moves along the rows.
-    fn move_sel(&mut self, by: isize) {
+    /// Up / Down / Page Up / Page Down / Home / End: the pick moves along the rows. With Shift the rows from the
+    /// anchor are picked; with Ctrl only the focus moves (Ctrl+Space picks it), as in Explorer.
+    fn move_sel(&mut self, by: isize, ctrl: bool, shift: bool) {
         let n = self.rows.len();
         if n == 0 {
             return;
         }
         let at = self.sel_index().unwrap_or(0) as isize;
         let to = (at + by).clamp(0, n as isize - 1) as usize;
-        self.pick_row(to);
+        if shift {
+            self.select_range(to, ctrl);
+            self.reveal = true;
+        } else if ctrl {
+            self.sel = Some(self.rows[to].item);
+            self.reveal = true;
+        } else {
+            self.pick_row(to);
+        }
     }
 
     pub fn for_test(&mut self, h: &mut Host, arg: &str) -> String {
@@ -2452,7 +2869,10 @@ impl SizeupContent {
                 "ok".into()
             }
             "state" => {
-                let Some(s) = &self.scan else { return format!("home drives={}", self.drives.as_ref().map(|d| d.len() as i64).unwrap_or(-1)) };
+                let Some(s) = &self.scan else {
+                    let mine: Vec<String> = self.computer_drives().iter().map(|d| d.root.to_string_lossy()).collect();
+                    return format!("home drives={} computer={} all={} free={}", self.drives.as_ref().map(|d| d.len() as i64).unwrap_or(-1), mine.join(","), self.all_drives as i32, self.free_pct as i32);
+                };
                 let t = lock(&s.tree);
                 let sel = self.sel.map(|i| String::from_utf16_lossy(view::name_of(&t, i))).unwrap_or_default();
                 format!(
@@ -2522,6 +2942,9 @@ impl SizeupContent {
                     "undo" => UNDO,
                     "pick" => PICK,
                     "max" => MAX,
+                    "alldrives" => ALL_DRIVES,
+                    "pctused" => PCT_USED,
+                    "pctfree" => PCT_FREE,
                     r if r.starts_with("crumb ") => CRUMB + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("drive ") => DRIVE + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("row ") => ROW + r[4..].parse::<u32>().unwrap_or(0),
@@ -2545,7 +2968,8 @@ impl SizeupContent {
                 "ok".into()
             }
             "del" | "ask" => {
-                // "del recycle|permanent|force|rescan <row>": starts it without asking; "ask ...": asks first
+                // "del recycle|permanent|force|rescan <row>[,<row>...]": starts it without asking; "ask ...": asks
+                // first; "picked" for the rows: what is picked now
                 let (w, row) = rest.split_once(' ').unwrap_or((rest, "0"));
                 let way = match w {
                     "recycle" => Way::Recycle,
@@ -2554,15 +2978,46 @@ impl SizeupContent {
                     "rescan" => Way::Rescan,
                     _ => return "unknown way".into(),
                 };
-                let Some(it) = row.trim().parse::<usize>().ok().and_then(|i| self.rows.get(i)).map(|r| r.item) else { return "no such row".into() };
-                self.sel = Some(it);
-                if cmd == "ask" {
-                    self.ask_delete(h, it, way);
+                let items: Vec<Item> = if row.trim() == "picked" {
+                    self.picked()
                 } else {
-                    self.begin(h, it, way);
+                    let v: Option<Vec<Item>> = row.split(',').map(|x| x.trim().parse::<usize>().ok().and_then(|i| self.rows.get(i)).map(|r| r.item)).collect();
+                    let Some(v) = v else { return "no such row".into() };
+                    if let Some(&first) = v.first() {
+                        self.select_only(first);
+                        self.marked.extend(v.iter().copied());
+                    }
+                    v
+                };
+                if cmd == "ask" {
+                    self.ask_delete(h, items, way);
+                } else {
+                    self.begin(h, items, way);
                 }
                 h.invalidate();
                 if cmd == "del" && self.deleting.is_none() { "refused".into() } else { "ok".into() }
+            }
+            "pick" => {
+                // "pick <row> [ctrl|shift|ctrlshift]": a click on the row's name with those keys held
+                let mut a = rest.split_whitespace();
+                let Some(i) = a.next().and_then(|x| x.parse::<usize>().ok()).filter(|&i| i < self.rows.len()) else { return "no such row".into() };
+                let keys = a.next().unwrap_or("");
+                self.row_click(i, keys.contains("ctrl"), keys.contains("shift"), false);
+                h.invalidate();
+                "ok".into()
+            }
+            "selectall" => {
+                self.select_all();
+                h.invalidate();
+                "ok".into()
+            }
+            "picked" => {
+                // what is picked (in the tree's order) and the focused row
+                let Some(s) = &self.scan else { return "no scan".into() };
+                let t = lock(&s.tree);
+                let names: Vec<String> = self.picked().iter().map(|&it| String::from_utf16_lossy(view::name_of(&t, it))).collect();
+                let focus = self.sel.map(|it| String::from_utf16_lossy(view::name_of(&t, it))).unwrap_or_default();
+                format!("{} [{}] focus={focus}", names.len(), names.join("|"))
             }
             "deleting" => match &self.deleting {
                 Some(d) => format!("busy phase={} deleted={}", d.run.progress.phase(), d.run.progress.deleted.load(Relaxed)),
@@ -2574,16 +3029,87 @@ impl SizeupContent {
                 format!("note={} undo={}", self.note.clone().unwrap_or_default(), self.undo.len())
             }
             "menu" => {
-                // the right-click menu of the picked item
-                if let Some(it) = self.sel {
-                    self.menu(h, it);
-                    return "ok".into();
+                // the right-click menu of what is picked
+                let items = self.acted_on();
+                if items.is_empty() {
+                    return "nothing picked".into();
                 }
-                "nothing picked".into()
+                self.menu(h, items);
+                "ok".into()
             }
             _ => "unknown sizeup command".into(),
         }
     }
+}
+
+/// How full a drive is, as a color: green while it has room, then yellow, orange and red as it fills up.
+fn fill_color(f: f64) -> u32 {
+    const STOPS: [(f64, u32); 6] = [(0.0, 0xFF2FB89A), (0.55, 0xFF58C46C), (0.72, 0xFFD6C44A), (0.85, 0xFFEC9A46), (0.93, 0xFFEE6258), (1.0, 0xFFEE6258)];
+    let f = f.clamp(0.0, 1.0);
+    let k = STOPS.iter().position(|s| s.0 >= f).unwrap_or(STOPS.len() - 1).max(1);
+    let ((f0, c0), (f1, c1)) = (STOPS[k - 1], STOPS[k]);
+    let t = if f1 > f0 { (f - f0) / (f1 - f0) } else { 1.0 };
+    let ch = |shift: u32| {
+        let (a, b) = (((c0 >> shift) & 0xFF) as f64, ((c1 >> shift) & 0xFF) as f64);
+        ((a + (b - a) * t).round() as u32) << shift
+    };
+    0xFF00_0000 | ch(16) | ch(8) | ch(0)
+}
+
+/// A drive's card (and My Computer's): its icon; its name (and `extra`, dimmer) with the percent on the right (used or
+/// free, as the start page's setting says); a bar colored by how full it is; then "used of total · free", each in its
+/// own color: the used part in the bar's color, the total plain, what is free in blue.
+#[allow(clippy::too_many_arguments)]
+fn drive_card(ui: &UiState, id: u32, glyph: &str, title: String, extra: String, used: u64, total: u64, free_pct: bool, w: f64) -> El {
+    let hot = ui.is_hot(id);
+    let ready = total > 0;
+    let f = if ready { (used as f64 / total as f64).clamp(0.0, 1.0) } else { 0.0 };
+    let state = fill_color(f);
+    let free = total.saturating_sub(used);
+    let mut name = vec![run(title, 14.5, SEMI, TEXT)];
+    if !extra.is_empty() {
+        name.push(run(format!("    {extra}"), 12.5, NORMAL, FAINT));
+    }
+    let mut top = grid(&[Len::Star(1.0), Len::Auto], &[]).child(runs(name).trimmed().vcenter());
+    if ready {
+        let (p, c, word) = if free_pct { (1.0 - f, FREE_C, "free") } else { (f, state, "used") };
+        top.push(runs(vec![run(SizeupContent::pct_text(p * 100.0), 14.0, SEMI, c), run(format!(" {word}"), 11.5, NORMAL, FAINT)]).vcenter().m(10.0, 0.0, 0.0, 0.0).col(1));
+    }
+    // the bar fills from the empty end's color to its own: a fuller drive runs through yellow and orange to red
+    let stops: Vec<(f64, u32)> = (0..=4).map(|k| (k as f64 / 4.0, fill_color(f * k as f64 / 4.0))).collect();
+    let bar = draw((0.0, 0.0), move |cv, r| {
+        cv.fill_round(r, 3.0, FREE_TRACK);
+        if f > 0.0 {
+            let w = (r.w * f).max(6.0);
+            cv.fill_gradient(Rect::new(r.x, r.y, w, r.h), 3.0, &stops, (0.0, 0.0), (1.0, 0.0));
+        }
+    })
+    .h(6.0)
+    .cell(1, 1)
+    .m(0.0, 9.0, 0.0, 8.0);
+    let sub = if ready {
+        runs(vec![
+            run(format::size(used as i64), 12.5, SEMI, state),
+            run("  of  ", 12.5, NORMAL, FAINT),
+            run(format::size(total as i64), 12.5, SEMI, TOTAL_C),
+            run("     ", 12.5, NORMAL, FAINT),
+            run(format::size(free as i64), 12.5, SEMI, FREE_C),
+            run(" free", 12.5, NORMAL, DIM),
+        ])
+    } else {
+        text("Not ready", sf(12.5, NORMAL), DIM)
+    };
+    let g = grid(&[Len::Px(40.0), Len::Star(1.0)], &[Len::Auto, Len::Auto, Len::Auto])
+        .child(text(glyph, icons(22.0), if hot { ACCENT_TEXT } else { 0xFFAEB6C2 }).top().m(0.0, 2.0, 0.0, 0.0))
+        .child(top.col(1))
+        .child(bar)
+        .child(sub.trimmed().cell(2, 1));
+    border(Some(Fill::Solid(if hot { 0xFF1D2229 } else { CARD })), Some(if hot { 0xFF3D4652 } else { CARD_BORDER }), 1.0, 10.0, Th::new(14.0, 14.0, 16.0, 14.0))
+        .w(w)
+        .m(0.0, 0.0, 14.0, 14.0)
+        .id(id)
+        .hand()
+        .child(g)
 }
 
 /// A small folder (the icon fonts differ between Windows versions: this one is drawn).
@@ -2925,7 +3451,7 @@ fn drives_now() -> Vec<DriveCard> {
             _ if has_disk(&root) => DriveGroup::Local,
             _ => DriveGroup::Cloud,
         };
-        // "Whole PC" = the fixed drives that are disks of this PC
+        // "My Computer" = the fixed drives that are disks of this PC
         let fixed = kind == 3 && group == DriveGroup::Local;
         out.push(DriveCard { root, title: format!("{label} ({letter}:)"), total: total as u64 * cluster, free: free as u64 * cluster, fixed, group });
     }
@@ -3020,9 +3546,23 @@ impl Content for SizeupContent {
                 self.reveal = true;
             }
             WHOLE => {
-                let roots: Vec<WString> = self.drives.iter().flatten().filter(|d| d.fixed).map(|d| d.root.clone()).collect();
+                let roots: Vec<WString> = self.computer_drives().iter().map(|d| d.root.clone()).collect();
                 if !roots.is_empty() {
                     self.start(h, roots);
+                }
+            }
+            ALL_DRIVES => {
+                self.all_drives = !self.all_drives;
+                let mut s = Settings::current();
+                s.trees_all_drives = self.all_drives;
+                s.save();
+            }
+            PCT_USED | PCT_FREE => {
+                self.free_pct = id == PCT_FREE;
+                let mut s = Settings::current();
+                if s.trees_free_pct != self.free_pct {
+                    s.trees_free_pct = self.free_pct;
+                    s.save();
                 }
             }
             PICK => {
@@ -3096,13 +3636,7 @@ impl Content for SizeupContent {
                     let x0 = rc.x + 8.0 + r.depth as f64 * INDENT;
                     x >= x0 - 2.0 && x < x0 + 18.0
                 });
-                if r.kids
-                    && chevron == Some(true)
-                    && let Item::Dir(d) = r.item
-                {
-                    self.toggle(d);
-                }
-                self.sel = Some(r.item);
+                self.row_click(i, win::key_down(0x11), win::key_down(0x10), r.kids && chevron == Some(true));
             }
             _ if (BIG..BIG + view::BIGGEST as u32).contains(&id) => {
                 let Some(f) = self.sum.as_ref().and_then(|s| s.biggest.get((id - BIG) as usize).copied()) else { return };
@@ -3207,20 +3741,26 @@ impl Content for SizeupContent {
         let id = h.hit_at(x, y).map(|h| h.id).unwrap_or(0);
         if id >= ROW {
             if let Some(r) = self.rows.get((id - ROW) as usize).copied() {
-                self.sel = Some(r.item);
+                // on one of several picked: the menu is for all of them; elsewhere only that row is picked
+                if self.marked.contains(&r.item) && self.marked.len() > 1 {
+                    self.sel = Some(r.item);
+                } else {
+                    self.select_only(r.item);
+                }
                 h.invalidate();
-                self.menu(h, r.item);
+                let items = self.picked();
+                self.menu(h, items);
             }
         } else if id == RINGS {
             if let Some(Some(i)) = self.ring_at(h, x, y)
                 && let Some(seg) = self.segs.get(i).copied()
             {
-                self.menu(h, seg.item);
+                self.menu(h, vec![seg.item]);
             }
         } else if (BIG..BIG + view::BIGGEST as u32).contains(&id)
             && let Some(f) = self.sum.as_ref().and_then(|s| s.biggest.get((id - BIG) as usize).copied())
         {
-            self.menu(h, Item::File(f));
+            self.menu(h, vec![Item::File(f)]);
         }
     }
 
@@ -3239,19 +3779,29 @@ impl Content for SizeupContent {
         const VK_F5: u16 = 0x74;
         const VK_C: u16 = 0x43;
         const VK_Z: u16 = 0x5A;
+        const VK_A: u16 = 0x41;
+        const VK_SPACE: u16 = 0x20;
         const VK_DELETE: u16 = 0x2E;
         if self.scan.is_none() {
             return false;
         }
         let page = ((self.list_h / RH).floor() as isize - 1).max(1);
         let ctrl = win::key_down(0x11);
+        let shift = win::key_down(0x10);
+        let all = self.rows.len() as isize;
         match vk {
-            VK_UP => self.move_sel(-1),
-            VK_DOWN => self.move_sel(1),
-            VK_PRIOR => self.move_sel(-page),
-            VK_NEXT => self.move_sel(page),
-            VK_HOME => self.move_sel(-(self.rows.len() as isize)),
-            VK_END => self.move_sel(self.rows.len() as isize),
+            VK_UP => self.move_sel(-1, ctrl, shift),
+            VK_DOWN => self.move_sel(1, ctrl, shift),
+            VK_PRIOR => self.move_sel(-page, ctrl, shift),
+            VK_NEXT => self.move_sel(page, ctrl, shift),
+            VK_HOME => self.move_sel(-all, ctrl, shift),
+            VK_END => self.move_sel(all, ctrl, shift),
+            VK_SPACE if ctrl => {
+                if let Some(it) = self.sel {
+                    self.toggle_mark(it);
+                }
+            }
+            VK_A if ctrl => self.select_all(),
             VK_RIGHT => {
                 if let Some(i) = self.sel_index() {
                     let r = self.rows[i];
@@ -3259,7 +3809,7 @@ impl Content for SizeupContent {
                         && r.kids
                     {
                         if r.open {
-                            self.move_sel(1);
+                            self.move_sel(1, false, false);
                         } else {
                             self.toggle(d);
                         }
@@ -3274,13 +3824,17 @@ impl Content for SizeupContent {
                     } else if let Some(p) = self.with_tree(|t| view::parent_of(t, r.item))
                         && p != tree::NONE
                     {
-                        self.sel = Some(Item::Dir(p));
+                        self.select_only(Item::Dir(p));
                         self.reveal = true;
                     }
                 }
             }
             VK_RETURN => {
-                if let Some(i) = self.sel_index() {
+                let picked = self.picked();
+                if picked.len() > 1 {
+                    // several picked: each opens, as Explorer's Enter
+                    self.open_items(&picked);
+                } else if let Some(i) = self.sel_index() {
                     let r = self.rows[i];
                     match r.item {
                         Item::Dir(d) if r.kids => self.toggle(d),
@@ -3290,21 +3844,23 @@ impl Content for SizeupContent {
                 }
             }
             VK_APPS => {
-                if let Some(it) = self.sel {
-                    self.menu(h, it);
+                let items = self.acted_on();
+                if !items.is_empty() {
+                    self.menu(h, items);
                 }
             }
             VK_F5 => self.rescan(h),
             VK_DELETE => {
-                if let Some(it) = self.sel {
-                    let way = if win::key_down(0x10) { Way::Permanent } else { Way::Recycle };
-                    self.ask_delete(h, it, way);
+                // only what is picked (never a focused row that isn't)
+                let items = self.picked();
+                if !items.is_empty() {
+                    let way = if shift { Way::Permanent } else { Way::Recycle };
+                    self.ask_delete(h, items, way);
                 }
             }
             VK_C if ctrl => {
-                if let Some(p) = self.sel.and_then(|it| self.item_path(it)) {
-                    win::set_clipboard_text(&p.to_string_lossy());
-                }
+                let items = self.acted_on();
+                self.copy_paths(&items);
             }
             VK_Z if ctrl => self.undo(h),
             _ => return false,

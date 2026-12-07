@@ -332,6 +332,68 @@ pub fn show_in_explorer(path: &WString) -> bool {
     ok || crate::sys::win::shell_open("explorer.exe", Some(&format!("/select,\"{}\"", path.to_string_lossy())))
 }
 
+/// Several items shown in Explorer: one window for each folder they are in (a few folders at most), the items in it
+/// selected together.
+pub fn show_many_in_explorer(paths: &[WString]) {
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFindLastID, ILFree, SHOpenFolderAndSelectItems};
+    let mut groups: Vec<(String, Vec<&WString>)> = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        let t = s.trim_end_matches('\\');
+        match t.rfind('\\') {
+            // a drive's own folder: on its own
+            Some(i) if i > 0 && !t.ends_with(':') => {
+                let folder = t[..i].to_string();
+                match groups.iter_mut().find(|g| g.0.eq_ignore_ascii_case(&folder)) {
+                    Some(g) => g.1.push(p),
+                    None => groups.push((folder, vec![p])),
+                }
+            }
+            _ => {
+                show_in_explorer(p);
+            }
+        }
+    }
+    for (folder, items) in groups.iter().take(8) {
+        let f = WString::from(if folder.ends_with(':') { format!("{folder}\\") } else { folder.clone() }.as_str()).to_wide_z();
+        unsafe {
+            let pf = ILCreateFromPathW(PCWSTR(f.as_ptr()));
+            if pf.is_null() {
+                continue;
+            }
+            let kids: Vec<_> = items.iter().map(|p| ILCreateFromPathW(PCWSTR(p.to_wide_z().as_ptr()))).filter(|k| !k.is_null()).collect();
+            let rel: Vec<*const _> = kids.iter().map(|&k| ILFindLastID(k) as *const _).collect();
+            if !rel.is_empty() {
+                let _ = SHOpenFolderAndSelectItems(pf, Some(&rel), 0);
+            }
+            for k in kids {
+                ILFree(Some(k));
+            }
+            ILFree(Some(pf));
+        }
+    }
+}
+
+/// Explorer's Properties of several items together (their total size, how many): modeless, as Explorer's own.
+pub fn properties_of_many(_owner: isize, paths: &[WString]) -> bool {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::UI::Shell::{BHID_DataObject, ILCreateFromPathW, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHMultiFileProperties};
+    unsafe {
+        let ids: Vec<_> = paths.iter().map(|p| ILCreateFromPathW(PCWSTR(p.to_wide_z().as_ptr()))).filter(|k| !k.is_null()).collect();
+        let list: Vec<*const _> = ids.iter().map(|&k| k as *const _).collect();
+        let ok = (|| -> windows::core::Result<()> {
+            let arr: IShellItemArray = SHCreateShellItemArrayFromIDLists(&list)?;
+            let data: IDataObject = arr.BindToHandler(None, &BHID_DataObject)?;
+            SHMultiFileProperties(&data, 0)
+        })()
+        .is_ok();
+        for k in ids {
+            ILFree(Some(k));
+        }
+        ok
+    }
+}
+
 /// The folders force delete never takes (Windows', the programs', every user's profile and main folders): each with
 /// what it is.
 pub fn protected_folders() -> Vec<(WString, &'static str)> {

@@ -62,6 +62,8 @@ pub struct Settings {
     pub update_checked: i64,                // the last check that got an answer (UTC FILETIME, 0 = never)
     pub update_latest: Option<String>,      // the latest release it saw ("v2.02")
     pub trees_window: Option<String>,       // Chopping Trees: where its window was and how its panes were split (2.52)
+    pub trees_all_drives: bool,             // Chopping Trees: My Computer takes the network and cloud drives too (2.54)
+    pub trees_free_pct: bool,               // Chopping Trees: the drives' percent is what is free (else what is used)
 }
 
 /// When Choppy looks for a newer version.
@@ -115,6 +117,8 @@ impl Default for Settings {
             update_checked: 0,
             update_latest: None,
             trees_window: None,
+            trees_all_drives: false,
+            trees_free_pct: false,
         }
     }
 }
@@ -235,6 +239,12 @@ impl Settings {
         if let Some(v) = d.get("TreesWindow").filter(|v| !v.is_empty()) {
             s.trees_window = Some(v.to_string());
         }
+        if let Some(v) = d.get("TreesAllDrives") {
+            s.trees_all_drives = v == "1";
+        }
+        if let Some(v) = d.get("TreesPercent") {
+            s.trees_free_pct = v == "free";
+        }
         let layout = d.get("SettingsVersion").and_then(netfmt::parse_int);
         if layout.is_none_or(|l| l < LAYOUT) {
             // from an older version (or none yet): the defaults, once; from now on they stay as they are set
@@ -272,6 +282,8 @@ impl Settings {
             ("UpdateEveryDays", self.update_every_days.to_string()),
             ("UpdateChecked", self.update_checked.to_string()),
             ("UpdateLatest", self.update_latest.clone().unwrap_or_default()),
+            ("TreesAllDrives", if self.trees_all_drives { "1" } else { "0" }.into()),
+            ("TreesPercent", if self.trees_free_pct { "free" } else { "used" }.into()),
             ("SettingsVersion", LAYOUT.to_string()),
         ];
         if let Some(t) = &self.trees_window {
@@ -617,7 +629,10 @@ mod tests {
         assert_eq!(saved["UpdateEveryDays"], "7");
         assert_eq!(saved["UpdateChecked"], "0");
         assert_eq!(saved["UpdateLatest"], "");
-        assert_eq!(saved.len(), 19);
+        // 2.54: Chopping Trees' start page: My Computer = this PC's disks, the percent = what is used
+        assert_eq!(saved["TreesAllDrives"], "0");
+        assert_eq!(saved["TreesPercent"], "used");
+        assert_eq!(saved.len(), 21);
         // values of other kinds, read as .NET reads them; a value no longer kept is removed on save
         reg_add(&key, "CloseAfterSeconds", "REG_DWORD", "7");
         reg_add(&key, "SpeedUnit", "REG_EXPAND_SZ", "%SystemRoot%");

@@ -18,7 +18,7 @@ pub const LINK: u8 = 4;
 pub const FAILED: u8 = 8;
 /// Deleted from Size up: it stays in the tree with nothing in it until the next scan.
 pub const GONE: u8 = 16;
-/// "This PC": the drives scanned together (no folder of its own).
+/// "My Computer": the drives scanned together (no folder of its own).
 pub const VIRTUAL: u8 = 32;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -121,7 +121,7 @@ fn ext_text(mut k: u128) -> WString {
 }
 
 impl Tree {
-    /// One root folder (`name` = how it shows: "C:\", "D:\Photos"), or "This PC" for several drives.
+    /// One root folder (`name` = how it shows: "C:\", "D:\Photos"), or "My Computer" for several drives.
     pub fn new(name: &WString, virtual_root: bool) -> Tree {
         let mut t = Tree {
             dirs: Vec::new(),
@@ -179,7 +179,7 @@ impl Tree {
         id
     }
 
-    /// A folder's full path ("C:\Users\me"); "This PC" for the virtual root.
+    /// A folder's full path ("C:\Users\me"); "My Computer" for the virtual root.
     pub fn path(&self, d: u32) -> WString {
         let mut parts: Vec<&[u16]> = Vec::new();
         let mut at = d;

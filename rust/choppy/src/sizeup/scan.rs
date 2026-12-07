@@ -129,12 +129,12 @@ struct Seen {
 }
 
 impl Scan {
-    /// Starts scanning these folders / drives (several = "This PC" above them) with `threads` threads.
+    /// Starts scanning these folders / drives (several = "My Computer" above them) with `threads` threads.
     pub fn start(roots: &[WString], threads: usize) -> Arc<Scan> {
         let threads = threads.clamp(1, 64);
         let several = roots.len() > 1;
         let shown = |r: &WString| paths::to_short(&paths::to_long(r));
-        let mut tree = Tree::new(&if several { WString::from("This PC") } else { shown(&roots[0]) }, several);
+        let mut tree = Tree::new(&if several { WString::from("My Computer") } else { shown(&roots[0]) }, several);
         let mut places = Vec::new();
         for r in roots {
             let dir = if several {
