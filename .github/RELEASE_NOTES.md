@@ -3,6 +3,9 @@
 ⚡ Windows 10 / 11 - fast, clear file copier ⚡ Everything that matters in one plain, dark window.
 
 ### What's in v2.06
+- **Size up:** right-click a folder or a drive → *Size up with Choppy* (or open Choppy and pick a drive, the whole PC or a folder) to see what fills it - folders biggest first, rings, kinds of files and the biggest files, by size or by room on the disk.
+- **Clean up from there:** *Del* sends to the Recycle Bin, *Shift+Del* deletes for good, and *Force delete* (as administrator) also deals with programs holding on to it. Windows' own folders, Program Files and your profile's main folders are never deleted.
+- **Quick on NTFS drives:** where Windows lets Choppy run as administrator without asking, a whole drive is read from its own file table, and folders closed to your account are counted too. Elsewhere the folders are listed as usual - nothing is asked.
 - **Drag and drop uses Choppy:** with *Default file manager* on, files dragged onto a folder in Explorer or on the desktop are copied or moved by Choppy - the same move or copy Windows would pick (Ctrl / Shift too). A right-button drag, Alt and drops on other programs stay Windows' own.
 - **Copies side by side:** copies that share no drive now run at the same time, each in its own window. A copy on the same disk still waits its turn.
 - **Shut down when done:** a small *Shut down* toggle in the extended view turns the PC off once every copy is done, after a 30 s countdown you can cancel.
