@@ -134,8 +134,11 @@ const OPEN_MAX: usize = 15;
 
 /// the start page's drive cards: their width; the total's and the free room's colors, the bar's empty part
 const CARD_W: f64 = 292.0;
-const TOTAL_C: u32 = 0xFFE6E9ED;
-const FREE_C: u32 = 0xFF6FB7F2;
+/// the start page's settings box (on the page's right side)
+const SETTINGS_W: f64 = 350.0;
+/// a drive's size: dark purple; what is free on it: blue
+const TOTAL_C: u32 = 0xFF9A5BE8;
+const FREE_C: u32 = 0xFF3DA5FF;
 const FREE_TRACK: u32 = 0xFF26303B;
 
 const SEL_BG: u32 = 0xFF1C3148;
@@ -1139,19 +1142,19 @@ impl SizeupContent {
         let total: u64 = mine.iter().map(|d| d.total).sum();
         let used: u64 = mine.iter().map(|d| d.total.saturating_sub(d.free)).sum();
         let tip = if self.all_drives { "Scans every drive: this PC's disks, the network drives and the cloud drives" } else { "Scans every drive inside this PC" };
-        // two cards wide where three cards fit in a row (the settings in the third place); else as wide as leaves the
-        // settings room beside it; in a narrow window the settings go under it
+        // two cards wide, the settings on the page's right side (their right edge in line with Choose folder's); in a
+        // window too narrow for both in a row, the card as wide as there is room and the settings under it, on the right
         let avail = if self.win_size.0 > 0.0 { self.win_size.0 - 2.0 - SPLIT - self.places_width() - 32.0 - 22.0 } else { 3.0 * (CARD_W + 14.0) };
-        let beside = avail - (CARD_W + 14.0) - 14.0 - 2.0;
+        let beside = avail - (SETTINGS_W + 8.0) - 14.0 - 2.0;
         let top = if beside >= CARD_W {
             let wide = beside.min(2.0 * CARD_W + 14.0);
             let computer = drive_card(ui, WHOLE, "\u{E977}", "My Computer".into(), letters.join("  "), used, total, free_pct, wide).tip(tip);
             // one row: the settings as tall as the card
-            grid(&[Len::Px(wide + 14.0), Len::Px(CARD_W + 14.0)], &[]).child(computer).child(self.page_settings(ui).col(1))
+            grid(&[Len::Px(wide + 14.0), Len::Star(1.0), Len::Auto], &[]).child(computer).child(self.page_settings(ui).col(2))
         } else {
             let wide = (avail - 14.0 - 2.0).clamp(CARD_W, 2.0 * CARD_W + 14.0);
             let computer = drive_card(ui, WHOLE, "\u{E977}", "My Computer".into(), letters.join("  "), used, total, free_pct, wide).tip(tip);
-            vstack().child(computer.left()).child(self.page_settings(ui).left())
+            vstack().child(computer.left()).child(self.page_settings(ui).right())
         };
         // My Computer first, above its drives; room below for the Choose a folder button in the corner
         let mut page = vstack().m(32.0, 10.0, 22.0, 120.0).child(top);
@@ -1207,12 +1210,12 @@ impl SizeupContent {
         self.drives.iter().flatten().filter(|d| d.fixed || (self.all_drives && d.group != DriveGroup::Local && d.total > 0)).collect()
     }
 
-    /// The start page's own settings, beside My Computer: whether My Computer takes in the network and cloud drives,
+    /// The start page's own settings, on its right side: whether My Computer takes in the network and cloud drives,
     /// and what the drives' percent shows. Kept in the settings.
     fn page_settings(&self, ui: &UiState) -> El {
         let label = |icon: El, s: &str| hstack().child(icon.size(16.0, 16.0).vcenter().m(0.0, 0.0, 10.0, 0.0)).child(text(s, sf(13.0, NORMAL), TEXT2).vcenter());
-        let all = toggle(ui, ALL_DRIVES, self.all_drives, Some(label(text("\u{E753}", icons(14.0), FAINT).center(), "Include network & cloud"))).tip(
-            "My Computer scans the network and cloud drives too (when they answer). Off: only the drives inside this PC.",
+        let all = toggle(ui, ALL_DRIVES, self.all_drives, Some(label(text("\u{E753}", icons(14.0), FAINT).center(), "Network & cloud drives in My Computer"))).tip(
+            "On: My Computer counts the network and cloud drives too (when they answer), in its total and its scan. Off: only the drives inside this PC.",
         );
         let pct = grid(&[Len::Star(1.0), Len::Auto], &[])
             .m(0.0, 10.0, 0.0, 0.0)
@@ -1226,7 +1229,7 @@ impl SizeupContent {
                             .child(Self::small_tab(ui, PCT_FREE, self.free_pct, "Free", "The percent beside each drive is how much of it is free")),
                     ),
             );
-        border(None, Some(CARD_BORDER), 1.0, 10.0, Th::new(16.0, 12.0, 14.0, 12.0)).w(CARD_W).m(0.0, 0.0, 14.0, 14.0).child(vstack().vcenter().child(all).child(pct))
+        border(None, Some(CARD_BORDER), 1.0, 10.0, Th::new(16.0, 12.0, 14.0, 12.0)).w(SETTINGS_W).m(0.0, 0.0, 8.0, 14.0).child(vstack().vcenter().child(all).child(pct))
     }
 
     fn small_tab(ui: &UiState, id: u32, on: bool, label: &str, tip: &str) -> El {
@@ -3057,8 +3060,9 @@ fn fill_color(f: f64) -> u32 {
 }
 
 /// A drive's card (and My Computer's): its icon; its name (and `extra`, dimmer) with the percent on the right (used or
-/// free, as the start page's setting says); a bar colored by how full it is; then "used of total · free", each in its
-/// own color: the used part in the bar's color, the total plain, what is free in blue.
+/// free, as the start page's setting says, in the bar's color either way); a bar colored by how full it is; then
+/// "used of total · free", each in its own color: the used part in the bar's color, the total dark purple, what is
+/// free blue.
 #[allow(clippy::too_many_arguments)]
 fn drive_card(ui: &UiState, id: u32, glyph: &str, title: String, extra: String, used: u64, total: u64, free_pct: bool, w: f64) -> El {
     let hot = ui.is_hot(id);
@@ -3072,8 +3076,9 @@ fn drive_card(ui: &UiState, id: u32, glyph: &str, title: String, extra: String, 
     }
     let mut top = grid(&[Len::Star(1.0), Len::Auto], &[]).child(runs(name).trimmed().vcenter());
     if ready {
-        let (p, c, word) = if free_pct { (1.0 - f, FREE_C, "free") } else { (f, state, "used") };
-        top.push(runs(vec![run(SizeupContent::pct_text(p * 100.0), 14.0, SEMI, c), run(format!(" {word}"), 11.5, NORMAL, FAINT)]).vcenter().m(10.0, 0.0, 0.0, 0.0).col(1));
+        // the percent says how full the drive is, as used or as free: either way in the bar's color
+        let (p, word) = if free_pct { (1.0 - f, "free") } else { (f, "used") };
+        top.push(runs(vec![run(SizeupContent::pct_text(p * 100.0), 14.0, SEMI, state), run(format!(" {word}"), 11.5, NORMAL, FAINT)]).vcenter().m(10.0, 0.0, 0.0, 0.0).col(1));
     }
     // the bar fills from the empty end's color to its own: a fuller drive runs through yellow and orange to red
     let stops: Vec<(f64, u32)> = (0..=4).map(|k| (k as f64 / 4.0, fill_color(f * k as f64 / 4.0))).collect();

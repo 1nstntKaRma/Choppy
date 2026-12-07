@@ -49,7 +49,7 @@ $ProgressPreference='SilentlyContinue'; $d="$env:TEMP\Choppy"; $z="$d.zip"; Remo
 | Choice | Result |
 |---|---|
 | **`[1] Install + Default file manager`** | Ctrl+V of files in Explorer opens Choppy (default). |
-| **`[2] Install - right-click only`** | Windows' copy stays the default; use right-click **Paste with Choppy**. |
+| **`[2] Install - right-click only`** | Windows' copy stays the default; right-click inside a folder → **Paste with Choppy**. |
 | **`[3] Remove Choppy`** | Removes everything it added. |
 | **`[4] Cancel`** | Changes nothing. |
 
@@ -91,7 +91,7 @@ See what fills a drive or a folder: right-click a folder → **SizeUp Folder** o
 
 **On:** Ctrl+V of files in an Explorer window or on the desktop opens Choppy, and so does dragging files onto a folder there - moved or copied as Windows would pick (same drive = move, Ctrl / Shift too). Pasting text (renaming a file, the address bar, search), a right-button drag, Alt (shortcuts) and drops on other programs stay Windows' own.
 
-**Off:** Windows is left alone - use right-click **Paste with Choppy** on folders and drives.
+**Off:** Windows is left alone - right-click inside a folder → **Paste with Choppy**. (While it's on, that entry isn't there: every paste is Choppy's already.)
 
 Switch it in Settings or from the tray icon. If Choppy in the tray ever closes without being quit, it starts itself again once it is fully closed - a Choppy that is only busy is left alone.
 
@@ -123,7 +123,8 @@ Everything is per user:
 - `%LOCALAPPDATA%\Programs\Choppy\Choppy.exe` (and `build.ps1`, which removes it) + a Start menu shortcut
 - An entry in Windows' list of apps (`HKCU\...\Uninstall\Choppy`)
 - `HKCU\Software\Choppy` (settings) and `%LOCALAPPDATA%\Choppy` (logs, Benchmark reports)
-- `HKCU\Software\Classes\{Directory, Directory\Background, Drive}\shell\ChoppyPaste` and `ChoppySizeUp` (right-click entries: *Paste with Choppy*, *SizeUp Folder* / *SizeUp Drive*)
+- `HKCU\Software\Classes\{Directory, Directory\Background, Drive}\shell\ChoppySizeUp` (right-click *SizeUp Folder* / *SizeUp Drive*)
+- Default file manager off only: `HKCU\Software\Classes\Directory\Background\shell\ChoppyPaste` (right-click *Paste with Choppy* inside a folder)
 - Default file manager only: `HKCU\...\Run\Choppy` (tray at sign-in)
 
 `Revert to Windows Copy.cmd` - or *Uninstall* in *Settings → Apps* - removes all of it (logs stay).

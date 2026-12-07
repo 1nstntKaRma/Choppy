@@ -180,7 +180,7 @@ function Install-ForUser([string]$Mode) {
     $s.Description = 'Choppy - fast, clear file copy'
     $s.Save()
     Start-Process $Installed -ArgumentList '--menu' -Wait
-    Say "  [Installed] Choppy $version - right-click a folder: Paste with Choppy, SizeUp Folder (SizeUp Drive on drives)" Green
+    Say "  [Installed] Choppy $version - right-click a folder: SizeUp Folder (SizeUp Drive on drives)" Green
     $default = switch ($Mode) { 'Apply' { $true } 'RightClick' { $false } default { $isNew -or $wasDefault } }
     if ($default) {
         Start-Process $Installed -ArgumentList '--takeover', 'on'
@@ -190,6 +190,7 @@ function Install-ForUser([string]$Mode) {
         Start-Process $Installed -ArgumentList '--takeover', 'off' -Wait
         Say "  [Off] Default file manager - Ctrl+V is Windows' own copy again" Green
     }
+    if (-not $default) { Say "  Right-click inside a folder: Paste with Choppy" Green }
     if ($Mode -eq 'Install') {
         Start-Sleep -Milliseconds 800
         Start-Process $Installed   # no arguments = Choppy's settings

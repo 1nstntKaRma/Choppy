@@ -1,6 +1,8 @@
 //! Windows integration, per user (HKCU) - no admin rights, nothing machine-wide (Takeover).
-//!  - Right-click "Paste with Choppy" and "Size up with Choppy" (folders, a folder's background, drives): always there
-//!    while Choppy is installed (the installed copy registers them; uninstall removes them).
+//!  - Right-click "SizeUp Folder" / "SizeUp Drive" (folders, a folder's background, drives): always there while Choppy
+//!    is installed (the installed copy registers them; uninstall removes them).
+//!  - Right-click "Paste with Choppy": only inside a folder (its background), and only while Choppy is NOT the default
+//!    file manager - as the default, every paste is Choppy's already. Both sit at the top of the menu, side by side.
 //!  - "Default file manager" (set): ON = Ctrl+V of files in Explorer goes to Choppy (tray copy with the keyboard hook,
 //!    started with Windows). Only one copier may take Ctrl+V: Ultracopier is closed and its startup entry is parked in
 //!    Choppy's settings. OFF = Windows is left alone (Ultracopier's entry is put back); Choppy then works only through
@@ -108,7 +110,6 @@ pub fn set(on: bool) -> Option<String> {
     let r = (|| -> Result<(), String> {
         if on {
             stop_ultracopier();
-            ensure_menu();
             set_values(&run, &[("Choppy", format!("\"{}\" --tray", exe_path()))])?;
         } else {
             if sys::reg_value_exists(&run, "Choppy") {
@@ -126,6 +127,8 @@ pub fn set(on: bool) -> Option<String> {
         s.explorer_takeover = on;
         s.save();
     }
+    // the right-click menu follows: "Paste with Choppy" only while Choppy is not the default
+    ensure_menu();
     crate::app::apply_takeover();
     None
 }
@@ -142,12 +145,12 @@ pub fn is_installed_copy() -> bool {
     exe_path().starts_with_ignore_case(&(dir + "\\"))
 }
 
-/// Right-click "Paste with Choppy" (installed copy only).
+/// The right-click entries (installed copy only), as the "Default file manager" setting has them.
 pub fn ensure_menu() {
     if registry_off() || !is_installed_copy() {
         return;
     }
-    let _ = write_verbs();
+    let _ = write_verbs(Settings::current().explorer_takeover);
 }
 
 /// Keeps the registered paths pointing at this exe (if Choppy was moved/updated).
@@ -168,19 +171,29 @@ pub fn remove_all() -> Option<String> {
     err
 }
 
-fn write_verbs() -> Result<(), String> {
+/// SizeUp on folders, a folder's background and drives; "Paste with Choppy" only on a folder's background (inside a
+/// folder, where a paste goes) and only while Choppy is not the default file manager (`takeover`), else removed.
+/// Both at the top of the menu: their names sort side by side ("ChoppyPaste", "ChoppySizeUp"), so Explorer shows
+/// them together, never with another program's entries between them.
+fn write_verbs(takeover: bool) -> Result<(), String> {
     let exe = exe_path();
     for parent in VERB_PARENTS {
+        let inside = parent.contains("Background");
+        let arg = if inside { "%V" } else { "%1" };
         let k = key(&format!(r"{parent}\{VERB_NAME}"));
-        set_values(
-            &k,
-            &[("MUIVerb", "Paste with Choppy".into()), ("Icon", format!("\"{exe}\",0")), ("Position", "Top".into())],
-        )?;
-        let arg = if parent.contains("Background") { "%V" } else { "%1" };
-        set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" paste \"{arg}\""))])?;
+        if inside && !takeover {
+            set_values(
+                &k,
+                &[("MUIVerb", "Paste with Choppy".into()), ("Icon", format!("\"{exe}\",0")), ("Position", "Top".into())],
+            )?;
+            set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" paste \"{arg}\""))])?;
+        } else {
+            // a folder or a drive itself, or Choppy is the default: no paste entry (earlier versions put it there)
+            let _ = sys::reg_delete_tree(&k);
+        }
         let k = key(&format!(r"{parent}\{SIZEUP_VERB}"));
         let name = if parent.contains("Drive") { "SizeUp Drive" } else { "SizeUp Folder" };
-        set_values(&k, &[("MUIVerb", name.into()), ("Icon", format!("\"{exe}\",0"))])?;
+        set_values(&k, &[("MUIVerb", name.into()), ("Icon", format!("\"{exe}\",0")), ("Position", "Top".into())])?;
         set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" --sizeup \"{arg}\""))])?;
     }
     Ok(())
