@@ -289,16 +289,32 @@ pub fn shell_window_counts() -> (Option<i32>, Option<i32>) {
 
 // ---------- Size up's actions ----------
 
-/// Explorer's Properties of a file or folder (modeless: it has its own window).
-pub fn properties(owner: isize, path: &WString) -> bool {
-    use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
-    let p = path.to_wide_z();
-    unsafe { SHObjectProperties((owner != 0).then_some(HWND(owner as *mut _)), SHOP_FILEPATH, PCWSTR(p.as_ptr()), PCWSTR::null()).as_bool() }
+// Each runs on the shell's thread (win::shell_do): Explorer can be slow to answer, and a property sheet keeps what it
+// shows on the thread that asked for it - a thread that stays.
+
+/// Explorer's Properties of a file or folder (modeless: it has its own window, as Explorer's own, owned by none of
+/// Choppy's: a window owned by one on another thread would tie the UI thread to that one).
+pub fn properties(path: &WString) {
+    let p = path.clone();
+    crate::sys::win::shell_do(move || {
+        use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+        let p = p.to_wide_z();
+        unsafe {
+            let _ = SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(p.as_ptr()), PCWSTR::null());
+        }
+    });
 }
 
 /// An Explorer window at the item's folder with the item selected (an open one is reused when it shows that
 /// folder); explorer.exe /select when the shell can't.
-pub fn show_in_explorer(path: &WString) -> bool {
+pub fn show_in_explorer(path: &WString) {
+    let p = path.clone();
+    crate::sys::win::shell_do(move || {
+        show_in_explorer_now(&p);
+    });
+}
+
+fn show_in_explorer_now(path: &WString) -> bool {
     use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
     let p = path.to_wide_z();
     let ok = unsafe {
@@ -311,12 +327,17 @@ pub fn show_in_explorer(path: &WString) -> bool {
             r
         }
     };
-    ok || crate::sys::win::shell_open("explorer.exe", Some(&format!("/select,\"{}\"", path.to_string_lossy())))
+    ok || crate::sys::win::shell_open_now("explorer.exe", Some(&format!("/select,\"{}\"", path.to_string_lossy())))
 }
 
 /// Several items shown in Explorer: one window for each folder they are in (a few folders at most), the items in it
 /// selected together.
 pub fn show_many_in_explorer(paths: &[WString]) {
+    let paths = paths.to_vec();
+    crate::sys::win::shell_do(move || show_many_now(&paths));
+}
+
+fn show_many_now(paths: &[WString]) {
     use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFindLastID, ILFree, SHOpenFolderAndSelectItems};
     let mut groups: Vec<(String, Vec<&WString>)> = Vec::new();
     for p in paths {
@@ -332,7 +353,7 @@ pub fn show_many_in_explorer(paths: &[WString]) {
                 }
             }
             _ => {
-                show_in_explorer(p);
+                show_in_explorer_now(p);
             }
         }
     }
@@ -357,7 +378,14 @@ pub fn show_many_in_explorer(paths: &[WString]) {
 }
 
 /// Explorer's Properties of several items together (their total size, how many): modeless, as Explorer's own.
-pub fn properties_of_many(_owner: isize, paths: &[WString]) -> bool {
+pub fn properties_of_many(paths: &[WString]) {
+    let paths = paths.to_vec();
+    crate::sys::win::shell_do(move || {
+        properties_of_many_now(&paths);
+    });
+}
+
+fn properties_of_many_now(paths: &[WString]) -> bool {
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::UI::Shell::{BHID_DataObject, ILCreateFromPathW, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHMultiFileProperties};
     unsafe {

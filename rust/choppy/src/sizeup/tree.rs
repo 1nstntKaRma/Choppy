@@ -83,6 +83,26 @@ pub struct Tree {
     pub generation: u64,
 }
 
+/// Where a tree stood (Tree::mark): its arrays' lengths, its generation and its extensions.
+pub struct Mark {
+    at: (usize, usize, usize, usize, u64),
+    ext_ids: HashMap<u128, u16>,
+}
+
+/// A graft made ready away from the tree (Tree::prepare_graft), for Tree::apply_graft.
+pub struct Graft {
+    d: u32,
+    at: (usize, usize, usize, usize, u64),
+    dirs: Vec<Dir>,
+    files: Vec<File>,
+    names: Vec<u16>,
+    new_exts: Vec<u128>,
+    root: Dir,
+}
+
+/// The arrays a graft replaced (Tree::apply_graft): dropped once the tree's lock is let go.
+pub type Spent = (Vec<Dir>, Vec<File>, Vec<u16>);
+
 /// What remove_dir / remove_file took out of the tree, kept so Tree::put_back can put it back (an undo).
 #[derive(Clone)]
 pub enum Removed {
@@ -437,6 +457,127 @@ impl Tree {
         self.generation += 1;
     }
 
+    /// Where the tree stands, for a graft made ready away from its lock (prepare_graft).
+    pub fn mark(&self) -> Mark {
+        Mark {
+            at: (self.dirs.len(), self.files.len(), self.names.len(), self.exts.len(), self.generation),
+            ext_ids: self.ext_ids.clone(),
+        }
+    }
+
+    /// graft's work, done without the tree (a whole drive's branch takes a tenth of a second or more, and the window
+    /// draws from the tree): the tree's arrays with the new folders, files and names after them, as graft would add
+    /// them to a tree still where `mark` saw it. The tree's own part is left blank, written once all the same, so the
+    /// memory is in hand: Windows hands a fresh array's pages out on first touch, tens of thousands for a drive.
+    pub fn prepare_graft(mark: Mark, d: u32, sub: &Tree) -> Graft {
+        let (dirs_at, files_at, names_at, exts_at, _) = mark.at;
+        let (base, file_base, name_base) = (dirs_at as u32, files_at as u32, names_at as u32);
+        let map = |i: u32| if i == 0 { d } else if i == NONE { NONE } else { base + i - 1 };
+        // the extensions by the tree's ids; new ones numbered after the tree's, as ext_id numbers them
+        let mut ext_map = vec![0u16; sub.exts.len()];
+        let mut new_exts: Vec<u128> = Vec::new();
+        let mut new_ids: HashMap<u128, u16> = HashMap::new();
+        for (i, e) in sub.exts.iter().enumerate().skip(1) {
+            let mut n: Vec<u16> = vec![b'x' as u16, b'.' as u16];
+            n.extend_from_slice(e.units());
+            let Some(k) = ext_key(&n) else { continue };
+            ext_map[i] = if let Some(&id) = mark.ext_ids.get(&k).or_else(|| new_ids.get(&k)) {
+                id
+            } else if exts_at + new_exts.len() >= u16::MAX as usize {
+                0
+            } else {
+                let id = (exts_at + new_exts.len()) as u16;
+                new_exts.push(k);
+                new_ids.insert(k, id);
+                id
+            };
+        }
+        let blank = || Dir { parent: NONE, name: (0, 0), files: (0, 0), children: Vec::new(), own: Sums::default(), total: Sums::default(), newest: 0, flags: 0 };
+        let mut dirs = Vec::with_capacity(dirs_at + sub.dirs.len().saturating_sub(1));
+        dirs.resize_with(dirs_at, blank);
+        dirs.extend(sub.dirs.iter().skip(1).map(|sd| Dir {
+            parent: map(sd.parent),
+            name: (sd.name.0 + name_base, sd.name.1),
+            files: (sd.files.0 + file_base, sd.files.1),
+            children: sd.children.iter().map(|&c| map(c)).collect(),
+            own: sd.own,
+            total: sd.total,
+            newest: sd.newest,
+            flags: sd.flags,
+        }));
+        let mut files = Vec::with_capacity(files_at + sub.files.len());
+        files.resize(files_at, File { size: 0, alloc: 0, mtime: 0, name_at: 0, dir: NONE, name_len: 0, ext: 0 });
+        files.extend(sub.files.iter().map(|f| File { name_at: f.name_at + name_base, dir: map(f.dir), ext: ext_map[f.ext as usize], ..*f }));
+        // the names in one piece: each folder's and file's sits where it sat in `sub`, moved along
+        let mut names = Vec::with_capacity(names_at + sub.names.len());
+        names.resize(names_at, 0u16);
+        names.extend_from_slice(&sub.names);
+        let r = &sub.dirs[0];
+        let root = Dir {
+            parent: NONE,
+            name: (0, 0),
+            files: (r.files.0 + file_base, r.files.1),
+            children: r.children.iter().map(|&c| map(c)).collect(),
+            own: r.own,
+            total: r.total,
+            newest: r.newest,
+            flags: r.flags,
+        };
+        Graft { d, at: mark.at, dirs, files, names, new_exts, root }
+    }
+
+    /// Puts a graft made ready by prepare_graft in place (what graft does), when the tree hasn't changed since its
+    /// mark (Err gives it back otherwise): only the tree's own part is copied in front of the new one. The arrays it
+    /// replaced come back, to be let go once the tree's lock is.
+    pub fn apply_graft(&mut self, mut g: Graft) -> Result<Spent, Graft> {
+        if (self.dirs.len(), self.files.len(), self.names.len(), self.exts.len(), self.generation) != g.at {
+            return Err(g);
+        }
+        for &k in &g.new_exts {
+            self.ext_id(Some(k));
+        }
+        g.files[..self.files.len()].copy_from_slice(&self.files);
+        g.names[..self.names.len()].copy_from_slice(&self.names);
+        for (to, from) in g.dirs.iter_mut().zip(self.dirs.iter_mut()) {
+            std::mem::swap(to, from);
+        }
+        let spent = (std::mem::replace(&mut self.dirs, g.dirs), std::mem::replace(&mut self.files, g.files), std::mem::replace(&mut self.names, g.names));
+        // then as graft: what was below the folder is dropped, the new branch linked, the folders above follow
+        let d = g.d;
+        let old = self.dirs[d as usize].total;
+        for c in std::mem::take(&mut self.dirs[d as usize].children) {
+            for x in self.subtree(c) {
+                let dir = &mut self.dirs[x as usize];
+                dir.flags |= GONE;
+                dir.total = Sums::default();
+                dir.own = Sums::default();
+                dir.files = (dir.files.0, 0);
+            }
+        }
+        let (start, count) = self.dirs[d as usize].files;
+        for f in &mut self.files[start as usize..(start + count) as usize] {
+            f.dir = NONE;
+        }
+        let r = g.root;
+        let me = &mut self.dirs[d as usize];
+        me.children = r.children;
+        me.files = r.files;
+        me.own = r.own;
+        me.total = r.total;
+        me.newest = r.newest;
+        me.flags = (me.flags & !(DENIED | FAILED)) | (r.flags & (DENIED | FAILED | LISTED));
+        let new = me.total;
+        let mut at = me.parent;
+        while at != NONE {
+            let t = &mut self.dirs[at as usize].total;
+            t.sub(&old);
+            t.add(&new);
+            at = self.dirs[at as usize].parent;
+        }
+        self.generation += 1;
+        Ok(spent)
+    }
+
     /// A folder's own files that are still there (indexes into `files`).
     pub fn files_of(&self, d: u32) -> impl Iterator<Item = usize> + '_ {
         let (start, count) = self.dirs[d as usize].files;
@@ -770,6 +911,54 @@ mod tests {
         let zip = t.files_of(big).find(|&i| t.file_name(&t.files[i]).to_string_lossy() == "new.zip").unwrap();
         assert_eq!(t.exts[t.files[zip].ext as usize].to_string_lossy(), "zip");
         assert_eq!(t.file_path(&t.files[zip]).to_string_lossy(), root.join("big").join("new.zip").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A graft made ready beside the tree comes out as graft's own; it is given back when the tree changed meanwhile.
+    #[test]
+    fn prepared_graft_is_graft() {
+        let root = std::env::temp_dir().join(format!("choppy-graft2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::create_dir_all(root.join("big").join("inner")).unwrap();
+        std::fs::write(root.join("keep").join("k.txt"), vec![0u8; 10]).unwrap();
+        std::fs::write(root.join("big").join("a.mp4"), vec![0u8; 1000]).unwrap();
+        std::fs::write(root.join("big").join("inner").join("b.mp4"), vec![0u8; 500]).unwrap();
+        let scan = |p: &std::path::Path| {
+            let s = crate::sizeup::scan::Scan::start(&[WString::from_os(p.as_os_str())], 4);
+            s.wait();
+            std::mem::replace(&mut *crate::sizeup::scan::lock(&s.tree), Tree::new(&WString::new(), false))
+        };
+        let t = scan(&root);
+        let big = t.dirs[0].children.iter().copied().find(|&c| t.dir_name(c).to_string_lossy() == "big").unwrap();
+        std::fs::remove_dir_all(root.join("big").join("inner")).unwrap();
+        std::fs::create_dir_all(root.join("big").join("more")).unwrap();
+        std::fs::write(root.join("big").join("new.zip"), vec![0u8; 7]).unwrap();
+        std::fs::write(root.join("big").join("README"), vec![0u8; 3]).unwrap();
+        std::fs::write(root.join("big").join("more").join("d.MKV"), vec![0u8; 20]).unwrap();
+        let sub = scan(&root.join("big"));
+        let (mut a, mut b) = (Tree::from_bytes(&t.to_bytes()).unwrap(), Tree::from_bytes(&t.to_bytes()).unwrap());
+        a.graft(big, &sub);
+        let g = Tree::prepare_graft(b.mark(), big, &sub);
+        assert!(b.apply_graft(g).is_ok());
+        let look = |t: &Tree| {
+            let dirs: Vec<String> = (0..t.dirs.len() as u32)
+                .map(|i| {
+                    let d = &t.dirs[i as usize];
+                    format!("{} {} {:?} {:?} {:?} {:?} {} {}", t.path(i).to_string_lossy(), d.parent, d.files, d.children, d.own, d.total, d.newest, d.flags)
+                })
+                .collect();
+            let files: Vec<String> = t.files.iter().map(|f| format!("{} {} {} {} {} {}", t.file_name(f).to_string_lossy(), f.size, f.alloc, f.mtime, f.dir, t.exts[f.ext as usize].to_string_lossy())).collect();
+            let exts: Vec<String> = t.exts.iter().map(|e| e.to_string_lossy()).collect();
+            (dirs, files, exts, t.generation)
+        };
+        assert_eq!(look(&a), look(&b));
+        assert_eq!(b.dirs[0].total.files, 5);
+        // the tree changed after its mark: the graft comes back, the tree as it was
+        let g = Tree::prepare_graft(b.mark(), big, &sub);
+        b.add_name(&w("x"));
+        assert!(b.apply_graft(g).is_err());
+        assert_eq!(look(&a).0, look(&b).0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

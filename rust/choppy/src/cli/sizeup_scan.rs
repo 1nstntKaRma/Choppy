@@ -98,8 +98,8 @@ pub fn sizeup_scan(args: &[WString]) -> i32 {
         s.wait();
         let t = lock(&s.tree);
         let how = match s.table_places() {
-            0 => format!("with {} threads", s.threads),
-            n => format!("with {} threads, {n} of {} from the drive's table", s.threads, s.roots.len()),
+            0 => format!("with {} threads", s.threads()),
+            n => format!("with {} threads, {n} of {} from the drive's table", s.threads(), s.roots.len()),
         };
         report(&mut out, run, &t, s.elapsed().as_secs_f64(), &how, s.unread());
     }

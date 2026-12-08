@@ -11,4 +11,4 @@ pub mod paste_log;
 pub mod shell_location;
 pub mod takeover;
 
-pub use takeover::{set as takeover_set, ultracopier_installed};
+pub use takeover::ultracopier_installed;

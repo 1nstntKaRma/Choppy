@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::engine::settings::Settings;
 use crate::sys::gfx::{Fam, Font, Rect};
 use crate::sys::win::{self, Spec};
 use crate::ui::host::{Content, Host, Sizing, Window};
@@ -105,8 +104,8 @@ impl Content for TrayMenu {
             SHOW => Box::new(crate::app::tray_open),
             SETTINGS => Box::new(|| crate::app::show_settings(None)),
             TAKEOVER => Box::new(|| {
-                let on = !Settings::current().explorer_takeover;
-                let _ = crate::explorer::takeover_set(on);
+                let on = !crate::app::takeover_wanted();
+                crate::app::switch_takeover(on, |_| crate::app::settings_reload());
             }),
             QUIT => Box::new(crate::app::quit_from_tray),
             UPDATE => Box::new(|| crate::update::click(false)),
@@ -140,7 +139,7 @@ pub fn shot(path: &std::path::Path) -> bool {
     let g = crate::app::gfx();
     let spec = Spec { popup: true, ..Default::default() };
     // the settings' lock is let go before the label takes it again
-    let takeover = Settings::current().explorer_takeover;
+    let takeover = crate::app::takeover_wanted();
     let take = TrayMenu { takeover, update: crate::update::label().map(|l| (l, crate::update::phase() == crate::update::Phase::Idle)) };
     let Some(w) = Window::create(&g, &spec, Sizing::ContentHeight(f64::INFINITY), 0.0, take) else { return false };
     let Ok(mut m) = w.try_borrow_mut() else { return false };
@@ -190,7 +189,7 @@ pub fn show() {
     };
     let Ok(mut m) = w.try_borrow_mut() else { return };
     let Window { host, c } = &mut *m;
-    c.takeover = Settings::current().explorer_takeover;
+    c.takeover = crate::app::takeover_wanted();
     c.update = crate::update::label().map(|l| (l, crate::update::phase() == crate::update::Phase::Idle));
     let (cx, cy) = win::cursor_screen();
     let (wa, dpi) = win::work_area_at(cx, cy);

@@ -14,7 +14,7 @@ use crate::sizeup::bin;
 use crate::sizeup::delete::{self, Finished, Way};
 use crate::sizeup::force;
 use crate::sizeup::kinds::{KINDS, KindMap};
-use crate::sizeup::scan::{self, Scan, lock};
+use crate::sizeup::scan::{Scan, lock};
 use crate::sizeup::tree::{self, Tree};
 use crate::sizeup::view::{self, Item, Row, Seg, SortBy, Summary};
 use crate::sys::force::{LinkInfo, link_info};
@@ -311,8 +311,9 @@ pub struct SizeupContent {
     icon: Option<Image>,
     is_max: bool,
     scan: Option<Arc<Scan>>,
-    /// the start page's drives (None while they are looked at)
+    /// the start page's drives (None while they are looked at), and which look they came from (the last one counts)
     drives: Option<Vec<DriveCard>>,
+    drives_look: u64,
     // what the tree shows
     open: HashSet<u32>,
     /// the item the keys move from and the rings show (Explorer's focus)
@@ -366,8 +367,14 @@ pub struct SizeupContent {
     /// folders closed to the user's account being listed by an administrator Choppy (the user clicked "Read as
     /// administrator"): the scan, how many, each one's tree (or why not) as it comes
     admin_run: Option<(Arc<Scan>, Vec<u32>, Arc<Mutex<Vec<(usize, Result<Tree, String>)>>>)>,
-    /// the links shown and where they lead, each read once (path -> the link; None: it couldn't be read)
+    /// the links shown and where they lead, each read once (path -> the link; None: it couldn't be read, or isn't yet)
     links: HashMap<String, Option<LinkInfo>>,
+    /// what the links' thread read, for `links` (see read_links), and the links on screen it is to read next
+    links_read: Arc<Mutex<Vec<(String, Option<LinkInfo>)>>>,
+    links_ask: Vec<String>,
+    /// a delete's items are being looked at before the question (see ask_delete); an Undo's are going back
+    asking: bool,
+    restoring: bool,
     /// what this window moved to the Recycle Bin in this scan, each delete's items together, the last on top: Undo
     /// (Ctrl+Z) puts the last delete's back
     undo: Vec<Vec<Undo>>,
@@ -525,6 +532,7 @@ impl SizeupContent {
             is_max: false,
             scan: None,
             drives: None,
+            drives_look: 0,
             open: HashSet::new(),
             sel: None,
             marked: HashSet::new(),
@@ -560,6 +568,10 @@ impl SizeupContent {
             held_skip: HashSet::new(),
             admin_run: None,
             links: HashMap::new(),
+            links_read: Arc::new(Mutex::new(Vec::new())),
+            links_ask: Vec::new(),
+            asking: false,
+            restoring: false,
             undo: Vec::new(),
             undo_offer: false,
         }
@@ -575,8 +587,8 @@ impl SizeupContent {
         if let Some(s) = self.scan.take() {
             s.cancel();
         }
-        let threads = roots.iter().map(scan::threads_for).max().unwrap_or(16);
-        let s = Scan::start(&roots, threads);
+        // the drives are looked at on a thread (a network drive asleep or a hard disk spinning up can take seconds)
+        let s = Scan::start_soon(&roots);
         self.scan = Some(s);
         self.open.clear();
         self.open.insert(0);
@@ -724,26 +736,32 @@ impl SizeupContent {
         }
     }
 
-    /// The start page's drives, looked at on a thread of their own (a network drive that is gone can take seconds).
+    /// The start page's drives, looked at on threads of their own (a network drive that is gone can take seconds):
+    /// the ones that answer within a moment show then, a later one as soon as it answers.
     fn look_at_drives(&mut self, h: &mut Host) {
         self.drives = None;
-        let w = h.win.raw();
-        std::thread::spawn(move || {
-            let found = std::panic::catch_unwind(|| (drives_now(), known_now())).unwrap_or_default();
-            win::post(Box::new(move || {
-                crate::app::with_sizeup(move |c, h| {
-                    if h.win.raw() != w {
-                        return;
-                    }
-                    c.drives = Some(found.0);
-                    c.known = found.1;
-                    c.make_places(h);
-                    if std::mem::take(&mut c.pending_computer) {
-                        c.start_computer(h);
-                    }
-                    h.invalidate();
-                })
-            }));
+        self.drives_look += 1;
+        let (w, look) = (h.win.raw(), self.drives_look);
+        let _ = std::thread::Builder::new().name("Drives look".into()).spawn(move || {
+            look_around(|drives, known| {
+                win::post(Box::new(move || {
+                    crate::app::with_sizeup(move |c, h| {
+                        // a newer look (the page asked again) wins
+                        if h.win.raw() != w || c.drives_look != look {
+                            return;
+                        }
+                        c.drives = Some(drives);
+                        if let Some(k) = known {
+                            c.known = k;
+                        }
+                        c.make_places(h);
+                        if std::mem::take(&mut c.pending_computer) {
+                            c.start_computer(h);
+                        }
+                        h.invalidate();
+                    })
+                }));
+            });
         });
     }
 
@@ -1575,12 +1593,17 @@ impl SizeupContent {
         let bar_on = n as f64 * RH > self.list_h + 0.5;
         let first = ((self.top / RH).floor().max(0.0) as usize).min(n);
         let last = (first + (self.list_h / RH).ceil() as usize + 2).min(n);
-        // where the links on screen lead: read once each (not on network drives, where it can be slow)
+        // where the links on screen lead: read once each, on a thread (see read_links)
+        self.links.extend(lock(&self.links_read).drain(..));
         for i in first..last {
             if let Item::Dir(d) = self.rows[i].item
                 && t.dirs[d as usize].flags & tree::LINK != 0
             {
-                self.links.entry(t.path(d).to_string_lossy()).or_insert_with_key(|p| if force::is_network(p) { None } else { link_info(p) });
+                let p = t.path(d).to_string_lossy();
+                if !self.links.contains_key(&p) {
+                    self.links.insert(p.clone(), None);
+                    self.links_ask.push(p);
+                }
             }
         }
         let mut list = vstack().m(0.0, 0.0, if bar_on { 0.0 } else { GUTTER }, 0.0).child(panel().h(first as f64 * RH));
@@ -2029,6 +2052,23 @@ impl SizeupContent {
         items.iter().filter_map(|&it| self.item_path(it)).collect()
     }
 
+    /// Where the links just shown lead, read on a thread (each opens the link on its drive, which can be slow to
+    /// answer while a scan or a copy keeps it busy; not on network drives): the rows say it at the next paint.
+    fn read_links(&mut self, h: &Host) {
+        if self.links_ask.is_empty() {
+            return;
+        }
+        let ask = std::mem::take(&mut self.links_ask);
+        let (found, w) = (self.links_read.clone(), h.win.raw());
+        let _ = std::thread::Builder::new().name("Links".into()).spawn(move || {
+            for p in ask {
+                let l = if force::is_network(&p) { None } else { std::panic::catch_unwind(|| link_info(&p)).ok().flatten() };
+                lock(&found).push((p, l));
+            }
+            win::invalidate_raw(w);
+        });
+    }
+
     /// The right-click menu for these items (one, or several picked).
     fn menu(&mut self, h: &mut Host, items: Vec<Item>) {
         let items: Vec<Item> = items
@@ -2146,15 +2186,33 @@ impl SizeupContent {
         if files.is_empty() {
             return;
         }
-        self.note = Some(if win::set_clipboard_files(&files) {
-            match files.len() {
-                1 => "Copied - Ctrl+V on a folder pastes it".to_string(),
-                n => format!("{} items copied - Ctrl+V on a folder pastes them", format::count(n as i64)),
+        // on a thread: another program can hold the clipboard for a moment (tried for half a second); the latest
+        // Ctrl+C wins
+        static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let me = LATEST.fetch_add(1, Relaxed) + 1;
+        let _ = std::thread::Builder::new().name("Clipboard".into()).spawn(move || {
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            if LATEST.load(Relaxed) != me {
+                return;
             }
-        } else {
-            "Couldn't copy - another program has the clipboard open".to_string()
+            let ok = win::set_clipboard_files(&files);
+            let n = files.len();
+            win::post(Box::new(move || {
+                crate::app::with_sizeup(move |c, h| {
+                    c.note = Some(if ok {
+                        match n {
+                            1 => "Copied - Ctrl+V on a folder pastes it".to_string(),
+                            n => format!("{} items copied - Ctrl+V on a folder pastes them", format::count(n as i64)),
+                        }
+                    } else {
+                        "Couldn't copy - another program has the clipboard open".to_string()
+                    });
+                    c.undo_offer = false;
+                    h.invalidate();
+                })
+            }));
         });
-        self.undo_offer = false;
     }
 
     /// The folder a paste goes into: the folder picked, or the folder of the file picked.
@@ -2200,9 +2258,9 @@ impl SizeupContent {
             M_PROPS => {
                 let paths = self.paths_of(&items);
                 if paths.len() == 1 {
-                    crate::sys::properties(h.win.raw(), &paths[0]);
+                    crate::sys::properties(&paths[0]);
                 } else if !paths.is_empty() {
-                    crate::sys::properties_of_many(h.win.raw(), &paths);
+                    crate::sys::properties_of_many(&paths);
                 }
             }
             M_COPY => self.copy_paths(&items),
@@ -2225,7 +2283,7 @@ impl SizeupContent {
 
     /// A folder or file of a finished scan (not the place scanned itself), while no other delete runs.
     fn can_delete(&self, it: Item) -> bool {
-        if self.deleting.is_some() || !self.scan.as_ref().is_some_and(|s| s.done()) {
+        if self.deleting.is_some() || self.restoring || !self.scan.as_ref().is_some_and(|s| s.done()) {
             return false;
         }
         match it {
@@ -2260,22 +2318,64 @@ impl SizeupContent {
         .unwrap_or_default()
     }
 
-    /// Asks first (what it is, how big, what the way of deleting means), then deletes. Several items: asked once.
+    /// Asks first (what it is, how big, what the way of deleting means), then deletes. Several items: asked once. The
+    /// question comes once the items have been looked at on a thread (whether each may go, where a link leads): that
+    /// opens each one, and a slow drive or thousands of items picked must not hold the window up.
     fn ask_delete(&mut self, h: &mut Host, items: Vec<Item>, way: Way) {
+        if self.asking {
+            return;
+        }
         let items = self.to_delete(items);
+        if items.is_empty() || !items.iter().all(|&it| self.can_delete(it)) {
+            return;
+        }
+        let paths: Vec<String> = self.paths_of(&items).iter().map(|p| p.to_string_lossy()).collect();
+        let Some(s) = self.scan.clone() else { return };
+        if paths.len() != items.len() {
+            return;
+        }
+        let generation = lock(&s.tree).generation;
+        let one_link = items.len() == 1 && matches!(items[0], Item::Dir(d) if self.with_tree(|t| t.dirs[d as usize].flags & tree::LINK != 0).unwrap_or(false));
+        self.asking = true;
+        let w = h.win.raw();
+        let looking = std::thread::Builder::new().name("Delete check".into()).spawn(move || {
+            let looked = std::panic::catch_unwind(|| Looked {
+                blocked: paths.iter().map(|p| force::blocked(p)).collect(),
+                led_to: if one_link { link_info(&paths[0]).and_then(|l| l.target) } else { None },
+            })
+            // it couldn't be looked at: nothing goes
+            .unwrap_or_else(|_| Looked { blocked: vec![Some("something Choppy couldn't check".into()); paths.len()], led_to: None });
+            win::post(Box::new(move || {
+                crate::app::with_sizeup(move |c, h| {
+                    c.asking = false;
+                    // the same scan, as it was, the items still there (the window may have moved on meanwhile)
+                    let same = h.win.raw() == w
+                        && c.scan.as_ref().is_some_and(|x| Arc::ptr_eq(x, &s))
+                        && lock(&s.tree).generation == generation
+                        && items.iter().all(|&it| c.can_delete(it));
+                    if same {
+                        c.ask_now(h, items, way, looked);
+                    }
+                })
+            }));
+        });
+        if looking.is_err() {
+            self.asking = false;
+        }
+    }
+
+    /// The question itself, once the items have been looked at (see ask_delete).
+    fn ask_now(&mut self, h: &mut Host, items: Vec<Item>, way: Way, looked: Looked) {
         if items.len() > 1 {
-            self.ask_delete_many(h, items, way);
+            self.ask_delete_many(h, items, way, looked);
             return;
         }
         let Some(&it) = items.first() else { return };
-        if !self.can_delete(it) {
-            return;
-        }
         let Some(path) = self.item_path(it) else { return };
         let path = path.to_string_lossy();
         // a link: only the link goes, never what it leads to - said so, with where it leads
         let link = matches!(it, Item::Dir(d) if self.with_tree(|t| t.dirs[d as usize].flags & tree::LINK != 0).unwrap_or(false));
-        let led_to = if link { link_info(&path).and_then(|l| l.target) } else { None };
+        let led_to = looked.led_to;
         let Some((name, what)) = self.with_tree(|t| {
             let name = String::from_utf16_lossy(view::name_of(t, it));
             let what = match it {
@@ -2295,7 +2395,7 @@ impl SizeupContent {
         }) else {
             return;
         };
-        if let Some(why) = force::blocked(&path) {
+        if let Some(why) = looked.blocked.first().cloned().flatten() {
             dialogs::show(Some(h.win), "Chopping Trees won't delete this", &format!("{name} is {why}."), "OK", None, |_| {});
             return;
         }
@@ -2330,7 +2430,7 @@ impl SizeupContent {
     }
 
     /// Asks once for several items (the first few by name with their sizes, all of them together), then deletes them.
-    fn ask_delete_many(&mut self, h: &mut Host, items: Vec<Item>, way: Way) {
+    fn ask_delete_many(&mut self, h: &mut Host, items: Vec<Item>, way: Way, looked: Looked) {
         if !items.iter().all(|&it| self.can_delete(it)) {
             return;
         }
@@ -2378,7 +2478,7 @@ impl SizeupContent {
             return;
         };
         let n = items.len();
-        let blocked: Vec<String> = paths.iter().zip(&names).filter_map(|(p, name)| force::blocked(p).map(|why| format!("{name} is {why}."))).collect();
+        let blocked: Vec<String> = looked.blocked.iter().zip(&names).filter_map(|(why, name)| why.as_ref().map(|why| format!("{name} is {why}."))).collect();
         if !blocked.is_empty() {
             dialogs::show(Some(h.win), "Chopping Trees won't delete these", &blocked.join("\n"), "OK", None, |_| {});
             return;
@@ -2450,18 +2550,39 @@ impl SizeupContent {
     /// Undo (Ctrl+Z): what the last delete moved to the Recycle Bin (one item or several) goes back where it was, and
     /// into the tree as it was.
     fn undo(&mut self, h: &mut Host) {
-        if self.deleting.is_some() || !self.scan.as_ref().is_some_and(|s| s.done()) {
+        if self.deleting.is_some() || self.restoring || !self.scan.as_ref().is_some_and(|s| s.done()) {
             return;
         }
         let Some(batch) = self.undo.pop() else { return };
+        self.restoring = true;
+        h.invalidate();
+        // the items go back on a thread (many of them, a drive slow to answer); the last taken out first
+        crate::app::off_thread(
+            "Undo",
+            move || {
+                batch
+                    .into_iter()
+                    .rev()
+                    .map(|u| {
+                        let r = std::panic::catch_unwind(|| bin::restore(&u.binned)).unwrap_or_else(|_| Err(format!("{} couldn't be brought back.", u.name)));
+                        (u, r)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |tried| crate::app::with_sizeup(move |c, h| c.undone(h, tried)),
+        );
+    }
+
+    /// The items of an Undo are back (or not): what came back is shown and picked, what didn't stays for Undo.
+    fn undone(&mut self, h: &mut Host, tried: Vec<(Undo, Result<(), String>)>) {
+        self.restoring = false;
         let mut back_items = Vec::new();
         let mut came: Vec<String> = Vec::new();
         let mut not_shown = 0;
         let mut failed: Vec<Undo> = Vec::new();
         let mut why = Vec::new();
-        // the last taken out goes back first
-        for u in batch.into_iter().rev() {
-            match bin::restore(&u.binned) {
+        for (u, r) in tried {
+            match r {
                 Ok(()) => {
                     came.push(u.name.clone());
                     let back = self.scan.as_ref().filter(|s| Arc::ptr_eq(s, &u.scan)).is_some_and(|s| lock(&s.tree).put_back(&u.removed));
@@ -3370,6 +3491,13 @@ fn link_words(name: &str, l: Option<&LinkInfo>) -> (String, String) {
     (short, tip)
 }
 
+/// What a delete's items were found to be on a thread (see ask_delete): for each, what it is when it must never go;
+/// where the one link asked about leads.
+struct Looked {
+    blocked: Vec<Option<String>>,
+    led_to: Option<String>,
+}
+
 /// What the middle of the rings says: the folder (or the piece under the mouse), its size, a line under it.
 struct Middle {
     label: String,
@@ -3618,46 +3746,95 @@ fn known_now() -> Vec<Known> {
     out
 }
 
-/// The drives the start page offers: every drive with something in it, the fixed ones first.
-fn drives_now() -> Vec<DriveCard> {
+/// How long the start page waits for all its drives before it shows the ones that answered (a network drive asleep or
+/// gone can take many seconds: it comes in later).
+const DRIVES_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// What one of the start page's lookups found (see look_around).
+enum Found {
+    Drive(Option<DriveCard>),
+    Known(Vec<Known>),
+}
+
+/// The drives the start page offers (every drive with something in it, the fixed ones first) and the user's own
+/// folders, each looked at on a thread of its own so that one slow to answer holds up nothing: `each(drives, folders)`
+/// gets what answered within a moment, then everything again each time one more answers (folders: None until known).
+fn look_around(mut each: impl FnMut(Vec<DriveCard>, Option<Vec<Known>>)) {
+    let (tx, rx) = std::sync::mpsc::channel::<Found>();
     let mask = crate::sys::get_logical_drives();
-    let mut out = Vec::new();
-    for i in 0..26u32 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let letter = (b'A' + i as u8) as char;
-        let root = WString::from(format!("{letter}:\\").as_str());
-        // 2 removable, 3 fixed, 4 network, 5 CD / DVD, 6 RAM disk
-        let kind = crate::sys::get_drive_type(&root);
-        if !matches!(kind, 2..=4 | 6) {
-            continue;
-        }
-        let Some((spc, bps, free, total)) = crate::sys::get_disk_free_space(&root) else { continue };
-        let cluster = spc as u64 * bps as u64;
-        let label = crate::sys::get_volume_information(&root, true).map(|v| v.label.to_string_lossy()).unwrap_or_default();
-        let label = if label.is_empty() {
-            match kind {
-                2 => "USB drive".to_string(),
-                4 => "Network drive".to_string(),
-                _ => "Local Disk".to_string(),
-            }
-        } else {
-            label
-        };
-        // a disk of this PC's has a disk number; a drive a cloud storage app makes (Google Drive's G:) only looks like one
-        let group = match kind {
-            4 => DriveGroup::Network,
-            6 => DriveGroup::Local,
-            _ if has_disk(&root) => DriveGroup::Local,
-            _ => DriveGroup::Cloud,
-        };
-        // "My Computer" = the fixed drives that are disks of this PC
-        let fixed = kind == 3 && group == DriveGroup::Local;
-        out.push(DriveCard { root, title: format!("{label} ({letter}:)"), total: total as u64 * cluster, free: free as u64 * cluster, fixed, group });
+    let mut left = 0;
+    for i in (0..26u32).filter(|i| mask & (1 << i) != 0) {
+        let tx = tx.clone();
+        let looking = std::thread::Builder::new().name("Drive look".into()).spawn(move || {
+            let _ = tx.send(Found::Drive(std::panic::catch_unwind(|| drive_now(i)).ok().flatten()));
+        });
+        left += looking.is_ok() as usize;
     }
-    out.sort_by_key(|d| (d.group, !d.fixed, d.root.to_string_lossy()));
-    out
+    let t = tx.clone();
+    left += std::thread::Builder::new()
+        .name("Folders look".into())
+        .spawn(move || {
+            let _ = t.send(Found::Known(std::panic::catch_unwind(known_now).unwrap_or_default()));
+        })
+        .is_ok() as usize;
+    drop(tx);
+    let (mut cards, mut known) = (Vec::new(), None);
+    fn take(m: Found, cards: &mut Vec<DriveCard>, known: &mut Option<Vec<Known>>) {
+        match m {
+            Found::Drive(c) => {
+                cards.extend(c);
+                cards.sort_by_key(|d| (d.group, !d.fixed, d.root.to_string_lossy()));
+            }
+            Found::Known(k) => *known = Some(k),
+        }
+    }
+    let until = Instant::now() + DRIVES_WAIT;
+    while left > 0 {
+        let Ok(m) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
+        left -= 1;
+        take(m, &mut cards, &mut known);
+    }
+    each(cards.clone(), known.clone());
+    // the rest, each as it answers
+    while left > 0 {
+        let Ok(m) = rx.recv() else { break };
+        left -= 1;
+        take(m, &mut cards, &mut known);
+        each(cards.clone(), known.clone());
+    }
+}
+
+/// Drive `i` (0 = A:) as the start page shows it; None for a drive with nothing in it (or not answering).
+fn drive_now(i: u32) -> Option<DriveCard> {
+    let letter = (b'A' + i as u8) as char;
+    let root = WString::from(format!("{letter}:\\").as_str());
+    // 2 removable, 3 fixed, 4 network, 5 CD / DVD, 6 RAM disk
+    let kind = crate::sys::get_drive_type(&root);
+    if !matches!(kind, 2..=4 | 6) {
+        return None;
+    }
+    let (spc, bps, free, total) = crate::sys::get_disk_free_space(&root)?;
+    let cluster = spc as u64 * bps as u64;
+    let label = crate::sys::get_volume_information(&root, true).map(|v| v.label.to_string_lossy()).unwrap_or_default();
+    let label = if label.is_empty() {
+        match kind {
+            2 => "USB drive".to_string(),
+            4 => "Network drive".to_string(),
+            _ => "Local Disk".to_string(),
+        }
+    } else {
+        label
+    };
+    // a disk of this PC's has a disk number; a drive a cloud storage app makes (Google Drive's G:) only looks like one
+    let group = match kind {
+        4 => DriveGroup::Network,
+        6 => DriveGroup::Local,
+        _ if has_disk(&root) => DriveGroup::Local,
+        _ => DriveGroup::Cloud,
+    };
+    // "My Computer" = the fixed drives that are disks of this PC
+    let fixed = kind == 3 && group == DriveGroup::Local;
+    Some(DriveCard { root, title: format!("{label} ({letter}:)"), total: total as u64 * cluster, free: free as u64 * cluster, fixed, group })
 }
 
 /// A drive with a disk under it (inside this PC, on USB, or a disk made of a file): Windows gives it a disk number.
@@ -4164,6 +4341,7 @@ impl Content for SizeupContent {
             again = true;
         }
         self.sync_title(h);
+        self.read_links(h);
         // the window grew: rows that weren't built show at the next paint
         if again {
             h.invalidate();

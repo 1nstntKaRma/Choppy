@@ -12,6 +12,9 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
 
 use crate::sys::win;
 use crate::ui::host::Window;
@@ -29,7 +32,7 @@ pub fn park() -> bool {
 }
 
 pub struct TestHook {
-    timer: usize,
+    stop: Arc<AtomicBool>,
 }
 
 /// The pictures are drawn at 1.5 x (144 DPI), like the C#'s RenderTargetBitmap.
@@ -43,16 +46,23 @@ impl TestHook {
         let ms = (crate::sys::now_local_file_time() / 10_000) % 1000;
         let sec = (crate::sys::now_local_file_time() / 10_000_000) % 60;
         append(&dir.join("out.txt"), &format!("ready {:02}:{:02}:{:02}.{:03}\r\n", now.hour, now.minute, sec, ms));
-        let d = dir.clone();
-        let timer = win::timer(150, false, Rc::new(move || poll(&d)));
-        TestHook { timer }
+        // the files are read and written on a thread of its own (a busy disk never holds the UI thread up); the
+        // commands run on the UI thread
+        let stop = Arc::new(AtomicBool::new(false));
+        let (d, s) = (dir.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("Test hook".into()).spawn(move || {
+            while !s.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(40));
+                poll(&d, &s);
+            }
+        });
+        TestHook { stop }
     }
-
 }
 
 impl Drop for TestHook {
     fn drop(&mut self) {
-        win::kill(self.timer);
+        self.stop.store(true, SeqCst);
     }
 }
 
@@ -73,7 +83,8 @@ fn append(f: &Path, text: &str) {
     }
 }
 
-fn poll(dir: &Path) {
+/// On the hook's thread: the commands in cmd.txt, each run on the UI thread in turn, its answer written here.
+fn poll(dir: &Path, stop: &AtomicBool) {
     let f = dir.join("cmd.txt");
     if !f.exists() {
         return;
@@ -84,16 +95,38 @@ fn poll(dir: &Path) {
         return;
     }
     let text = String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes)).to_string();
+    let out = dir.join("out.txt");
     for raw in text.split('\n') {
-        let line = raw.trim();
+        let line = raw.trim().to_string();
         if line.is_empty() {
             continue;
         }
-        let result = match catch_unwind(AssertUnwindSafe(|| run(line))) {
-            Ok(r) => r,
-            Err(e) => format!("error {}", crate::engine::panic_message(e.as_ref())),
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let o = out.clone();
+        win::post(Box::new(move || {
+            let result = match catch_unwind(AssertUnwindSafe(|| run(&line))) {
+                Ok(r) => r,
+                Err(e) => format!("error {}", crate::engine::panic_message(e.as_ref())),
+            };
+            let text = format!("{line} => {result}\r\n");
+            if line == "quit" {
+                // the process ends right after this: written now
+                append(&o, &text);
+                let _ = tx.send(None);
+            } else {
+                let _ = tx.send(Some(text));
+            }
+        }));
+        let answer = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(a) => break a,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !stop.load(SeqCst) => {}
+                Err(_) => return,
+            }
         };
-        append(&dir.join("out.txt"), &format!("{line} => {result}\r\n"));
+        if let Some(text) = answer {
+            append(&out, &text);
+        }
     }
 }
 
@@ -204,7 +237,7 @@ fn run(line: &str) -> String {
             // "history open" (from Settings), "history list", "history press retry 2|clear", "history close"
             let a = arg.trim();
             if a == "open" {
-                crate::app::show_history(crate::app::settings_win());
+                crate::app::show_history();
                 return "ok".into();
             }
             let Some(w) = crate::app::with(|a| a.history.clone()).flatten() else { return "history not open".into() };

@@ -505,31 +505,162 @@ impl Win {
     }
 
     /// The taskbar button's progress (TaskbarItemInfo): 0 none, 1 indeterminate, 2 normal, 8 paused.
+    /// The window's progress on its taskbar button (see taskbar_say: the UI thread never waits for the taskbar).
     pub fn taskbar_progress(&self, state: u32, value: f64) {
-        TASKBAR.with(|t| {
-            let mut t = t.borrow_mut();
-            if t.is_none() {
-                *t = unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok() };
-                if let Some(tb) = t.as_ref() {
+        taskbar_say(|s| {
+            s.progress.insert(self.0.0 as isize, (state, (value.clamp(0.0, 1.0) * 1000.0) as u64));
+        });
+    }
+}
+
+/// What Choppy shows on the taskbar, waiting to be handed over: the tray icon's calls in order, the latest of the rest.
+#[derive(Default)]
+struct TaskbarNews {
+    /// the tray icon added, changed (its dot) or removed, in the order asked
+    tray: Vec<TrayCall>,
+    /// the tray icon's tip: (the window its messages go to, the text)
+    tip: Option<(isize, [u16; 128])>,
+    /// each window's progress on its taskbar button: (state, 0-1000)
+    progress: HashMap<isize, (u32, u64)>,
+}
+
+/// One Shell_NotifyIcon call; `destroy`: the icon Explorer showed before this one, destroyed once it has this one.
+struct TrayCall {
+    msg: NOTIFY_ICON_MESSAGE,
+    d: NOTIFYICONDATAW,
+    destroy: Option<isize>,
+}
+
+// the window and the icon in it are this process's own, good on any of its threads
+unsafe impl Send for TrayCall {}
+
+/// The news, and how many were handed in / have reached Explorer (taskbar_flush waits for the second).
+struct Taskbar {
+    news: Option<TaskbarNews>,
+    asked: u64,
+    done: u64,
+}
+
+static TASKBAR: Mutex<Taskbar> = Mutex::new(Taskbar { news: None, asked: 0, done: 0 });
+static TASKBAR_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static TASKBAR_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Hands `f`'s news to the taskbar's thread. Windows waits for Explorer's taskbar to answer each (the tray tip changes
+/// every second during a copy, the progress more often): a taskbar busy or hung - Explorer starting again, a slow
+/// network folder in its window - holds that thread, never the UI thread; meanwhile only the latest tip and progress
+/// count, the tray icon's own calls all go, in order.
+fn taskbar_say(f: impl FnOnce(&mut TaskbarNews)) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    {
+        let mut t = TASKBAR.lock().unwrap_or_else(|e| e.into_inner());
+        f(t.news.get_or_insert_with(TaskbarNews::default));
+        t.asked += 1;
+    }
+    STARTED.call_once(|| {
+        if std::thread::Builder::new().name("Taskbar".into()).spawn(taskbar_thread).is_err() {
+            HERE.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    if HERE.load(std::sync::atomic::Ordering::SeqCst) {
+        // no thread for it (Windows out of room for one): handed over from here
+        taskbar_turn(&mut None, &mut HashMap::new());
+    } else {
+        TASKBAR_WAKE.notify_one();
+    }
+}
+
+fn taskbar_thread() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let mut list: Option<ITaskbarList3> = None;
+    let mut shown: HashMap<isize, (u32, u64)> = HashMap::new();
+    loop {
+        {
+            let mut t = TASKBAR.lock().unwrap_or_else(|e| e.into_inner());
+            while t.news.is_none() {
+                t = TASKBAR_WAKE.wait(t).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| taskbar_turn(&mut list, &mut shown)));
+    }
+}
+
+/// Hands the news waiting over to Explorer.
+fn taskbar_turn(list: &mut Option<ITaskbarList3>, shown: &mut HashMap<isize, (u32, u64)>) {
+    let (news, asked) = {
+        let mut t = TASKBAR.lock().unwrap_or_else(|e| e.into_inner());
+        (t.news.take(), t.asked)
+    };
+    if let Some(news) = news {
+        for c in news.tray {
+            unsafe {
+                let _ = Shell_NotifyIconW(c.msg, &c.d);
+                if let Some(old) = c.destroy {
+                    let _ = DestroyIcon(HICON(old as *mut c_void));
+                }
+            }
+        }
+        if let Some((hwnd, tip)) = news.tip {
+            let d = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: HWND(hwnd as *mut c_void),
+                uID: 1,
+                uFlags: NIF_TIP,
+                szTip: tip,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+            }
+        }
+        for (hwnd, (state, value)) in news.progress {
+            if shown.get(&hwnd) == Some(&(state, value)) {
+                continue;
+            }
+            if list.is_none() {
+                *list = unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok() };
+                if let Some(tb) = list.as_ref() {
                     unsafe {
                         let _ = tb.HrInit();
                     }
                 }
             }
-            if let Some(tb) = t.as_ref() {
-                unsafe {
-                    let _ = tb.SetProgressState(self.0, TBPFLAG(state as i32));
-                    if state == 2 || state == 8 {
-                        let _ = tb.SetProgressValue(self.0, (value.clamp(0.0, 1.0) * 1000.0) as u64, 1000);
-                    }
+            let Some(tb) = list.as_ref() else { continue };
+            let w = HWND(hwnd as *mut c_void);
+            unsafe {
+                let _ = tb.SetProgressState(w, TBPFLAG(state as i32));
+                if state == 2 || state == 8 {
+                    let _ = tb.SetProgressValue(w, value, 1000);
                 }
             }
-        });
+            // a window gone is forgotten (its handle can come back for another one)
+            if unsafe { IsWindow(Some(w)).as_bool() } {
+                shown.insert(hwnd, (state, value));
+            } else {
+                shown.remove(&hwnd);
+            }
+        }
     }
+    let mut t = TASKBAR.lock().unwrap_or_else(|e| e.into_inner());
+    t.done = t.done.max(asked);
+    TASKBAR_DONE.notify_all();
 }
 
-thread_local! {
-    static TASKBAR: RefCell<Option<ITaskbarList3>> = const { RefCell::new(None) };
+/// Waits (`ms` at most) until what was handed to the taskbar's thread has reached Explorer: a Choppy that ends takes
+/// its tray icon with it.
+pub fn taskbar_flush(ms: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut t = TASKBAR.lock().unwrap_or_else(|e| e.into_inner());
+    while t.done < t.asked {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return;
+        }
+        t = TASKBAR_DONE.wait_timeout(t, until - now).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+    }
 }
 
 unsafe fn monitor_work(mon: HMONITOR) -> (i32, i32, i32, i32) {
@@ -932,6 +1063,13 @@ fn hit_test(slot: &Slot, h: HWND, l: LPARAM) -> u32 {
     HTCLIENT
 }
 
+/// Asks for a window to be drawn again, from any thread (`hwnd` = Win::raw; not for a layered window).
+pub fn invalidate_raw(hwnd: isize) {
+    unsafe {
+        let _ = InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
+    }
+}
+
 /// A layered window has no WM_PAINT: its handler gets Ev::Paint once the UI thread is free (one for many asks).
 pub fn request_paint(w: Win) {
     let Some(s) = w.slot() else { return };
@@ -976,6 +1114,10 @@ fn dispatch_hwnd() -> HWND {
 /// Makes this thread the UI thread: its hidden window takes posted work, app timers and the tray's messages.
 pub fn init_ui_thread() {
     ensure_classes();
+    // a scan keeps every core busy (two threads for each): the windows answer first all the same. The UI thread is
+    // mostly waiting, so this takes nothing from anyone; the scan's threads stay at normal (lower ones go to a hybrid
+    // CPU's slower cores)
+    super::set_thread_priority_above_normal();
     unsafe {
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ChoppyDispatch"), w!("Choppy"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(inst()), None);
         if let Ok(h) = h {
@@ -1139,11 +1281,9 @@ extern "system" fn dispatch_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             m if m != 0 && m == TASKBAR_CREATED.with(|t| t.get()) => {
                 // Explorer started again: the tray icon has to be added again
-                TRAY.with(|t| {
-                    if let Some(d) = t.borrow().as_ref() {
-                        let _ = Shell_NotifyIconW(NIM_ADD, d);
-                    }
-                });
+                if let Some(d) = TRAY.with(|t| *t.borrow()) {
+                    tray_now(TrayCall { msg: NIM_ADD, d, destroy: None });
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(h, msg, w, l),
@@ -1303,8 +1443,9 @@ pub fn small_icon_px() -> i32 {
     unsafe { GetSystemMetrics(SM_CXSMICON) }
 }
 
-/// The tray's icon: the small app icon, with the dot when there is one.
-fn tray_icon() -> HICON {
+/// The tray's icon: the small app icon, with the dot when there is one; and the icon with a dot it replaces (destroyed
+/// once Explorer has the new one, see TrayCall).
+fn tray_icon() -> (HICON, Option<isize>) {
     unsafe {
         let px = GetSystemMetrics(SM_CXSMICON);
         if let Some(c) = TRAY_DOT.with(|d| d.get())
@@ -1312,13 +1453,10 @@ fn tray_icon() -> HICON {
         {
             add_dot(&mut p, px, c);
             if let Some(icon) = icon_from_pixels(&p, px) {
-                if let Some(old) = TRAY_DOTTED.with(|d| d.replace(Some(icon.0 as isize))) {
-                    let _ = DestroyIcon(HICON(old as *mut c_void));
-                }
-                return icon;
+                return (icon, TRAY_DOTTED.with(|d| d.replace(Some(icon.0 as isize))));
             }
         }
-        LoadImageW(Some(inst()), PCWSTR(ICON_ID as usize as *const u16), IMAGE_ICON, px, px, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
+        (LoadImageW(Some(inst()), PCWSTR(ICON_ID as usize as *const u16), IMAGE_ICON, px, px, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default(), None)
     }
 }
 
@@ -1327,59 +1465,67 @@ pub fn tray_dot(color: Option<u32>) {
     if TRAY_DOT.with(|d| d.replace(color)) == color {
         return;
     }
-    TRAY.with(|t| {
-        if let Some(d) = t.borrow_mut().as_mut() {
-            d.hIcon = tray_icon();
-            d.uFlags = NIF_ICON;
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, d);
-            }
-            d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        }
+    let call = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let d = t.as_mut()?;
+        let (icon, old) = tray_icon();
+        d.hIcon = icon;
+        let mut m = *d;
+        m.uFlags = NIF_ICON;
+        Some(TrayCall { msg: NIM_MODIFY, d: m, destroy: old })
     });
+    if let Some(c) = call {
+        tray_now(c);
+    }
 }
 
 /// Adds the tray icon (the small app icon) with its tooltip; `on` gets its mouse messages.
 pub fn tray_add(tip: &str, on: Rc<dyn Fn(u32)>) {
     TRAY_HANDLER.with(|t| *t.borrow_mut() = Some(on));
-    unsafe {
-        let icon = tray_icon();
-        let mut d = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: dispatch_hwnd(),
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY,
-            hIcon: icon,
-            ..Default::default()
-        };
+    let (icon, old) = tray_icon();
+    let mut d = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: dispatch_hwnd(),
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    copy_w(&mut d.szTip, tip);
+    TRAY.with(|t| *t.borrow_mut() = Some(d));
+    tray_now(TrayCall { msg: NIM_ADD, d, destroy: old });
+}
+
+/// The tray icon's tooltip: kept for the icon added again, handed to the taskbar on its thread (see taskbar_say).
+pub fn tray_tip(tip: &str) {
+    let news = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let d = t.as_mut()?;
         copy_w(&mut d.szTip, tip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &d);
-        TRAY.with(|t| *t.borrow_mut() = Some(d));
+        Some((d.hWnd.0 as isize, d.szTip))
+    });
+    if let Some(n) = news {
+        taskbar_say(|s| s.tip = Some(n));
     }
 }
 
-pub fn tray_tip(tip: &str) {
-    TRAY.with(|t| {
-        if let Some(d) = t.borrow_mut().as_mut() {
-            d.uFlags = NIF_TIP;
-            copy_w(&mut d.szTip, tip);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, d);
-            }
-            d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+/// The tray icon's own calls (added, its dot, removed) go at once, from the UI thread; only its tip and the taskbar
+/// progress go through the taskbar's thread.
+fn tray_now(c: TrayCall) {
+    unsafe {
+        let _ = Shell_NotifyIconW(c.msg, &c.d);
+        if let Some(old) = c.destroy {
+            let _ = DestroyIcon(HICON(old as *mut c_void));
         }
-    });
+    }
 }
 
+/// Takes the tray icon away.
 pub fn tray_remove() {
-    TRAY.with(|t| {
-        if let Some(d) = t.borrow_mut().take() {
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &d);
-            }
-        }
-    });
+    if let Some(d) = TRAY.with(|t| t.borrow_mut().take()) {
+        tray_now(TrayCall { msg: NIM_DELETE, d, destroy: None });
+    }
     TRAY_HANDLER.with(|t| *t.borrow_mut() = None);
 }
 
@@ -1497,13 +1643,77 @@ pub fn set_clipboard_files(files: &[crate::wstr::WString]) -> bool {
 }
 
 /// Process.Start(file, args) with the shell (explorer.exe /select,..., notepad.exe, a web page).
-pub fn shell_open(file: &str, args: Option<&str>) -> bool {
+/// Opens a file, a folder or a program the way Explorer would, on the shell's thread (see shell_do): the UI thread
+/// never waits for it.
+pub fn shell_open(file: &str, args: Option<&str>) {
+    let (file, args) = (file.to_string(), args.map(str::to_string));
+    shell_do(move || {
+        shell_open_now(&file, args.as_deref());
+    });
+}
+
+/// A job for the shell's thread.
+type ShellJob = Box<dyn FnOnce() + Send>;
+
+struct ShellThread {
+    jobs: Mutex<std::sync::mpsc::Sender<ShellJob>>,
+    tid: u32,
+}
+
+/// Runs `f` on the shell's thread: a thread of its own (an STA with a message loop, as long as Choppy runs) for what
+/// asks Explorer or another program something - open a file, show it in Explorer, its Properties. Explorer can be slow
+/// to answer and a program's handler can take its time; the UI thread never waits for any of it. Jobs run in turn.
+pub fn shell_do(f: impl FnOnce() + Send + 'static) {
+    static T: std::sync::OnceLock<Option<ShellThread>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ShellJob>();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+        std::thread::Builder::new()
+            .name("Shell".into())
+            .spawn(move || unsafe {
+                use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                // its message queue first: a wake-up posted before the first wait isn't lost
+                let mut m = MSG::default();
+                let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+                let _ = tid_tx.send(GetCurrentThreadId());
+                loop {
+                    while let Ok(job) = rx.try_recv() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                    // a job's post wakes it; the jobs are looked at now and then anyway (a dialog's own message loop
+                    // can take the wake-up)
+                    MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                }
+            })
+            .ok()?;
+        let tid = tid_rx.recv().ok()?;
+        Some(ShellThread { jobs: Mutex::new(tx), tid })
+    });
+    match t {
+        Some(t) => {
+            let _ = t.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(f));
+            unsafe {
+                let _ = PostThreadMessageW(t.tid, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+        // no thread to be had: here, then
+        None => f(),
+    }
+}
+
+/// ShellExecuteEx, here and now (on the shell's thread: see shell_open). False = it couldn't.
+pub fn shell_open_now(file: &str, args: Option<&str>) -> bool {
     unsafe {
         let f = HSTRING::from(file);
         let a = args.map(HSTRING::from);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_FLAG_NO_UI,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
             lpFile: PCWSTR(f.as_ptr()),
             lpParameters: a.as_ref().map(|a| PCWSTR(a.as_ptr())).unwrap_or(PCWSTR::null()),
             nShow: SW_SHOWNORMAL.0,

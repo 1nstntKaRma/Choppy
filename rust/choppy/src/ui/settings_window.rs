@@ -135,7 +135,8 @@ impl SettingsContent {
             Some("mbs") => "mbs".into(),
             _ => "auto".into(),
         };
-        self.takeover = s.explorer_takeover;
+        // (a switch still being carried out shows as asked)
+        self.takeover = crate::app::takeover_asked().unwrap_or(s.explorer_takeover);
         self.update_check = s.update_check;
         self.update_when = s.update_when;
         if focused != UPD_AFTER_VALUE {
@@ -267,16 +268,17 @@ impl SettingsContent {
         }
     }
 
-    fn takeover_changed(&mut self, h: &mut Host) {
+    /// The switch is carried out on a thread (see app::switch_takeover); the window shows how it ended.
+    fn takeover_changed(&mut self, _h: &mut Host) {
         if self.loading {
             return;
         }
-        if let Some(err) = crate::explorer::takeover_set(self.takeover) {
-            crate::ui::dialogs::show(Some(h.win), "Couldn't change the Explorer setting", &err, "OK", None, |_| {});
-            self.loading = true;
-            self.takeover = Settings::current().explorer_takeover;
-            self.loading = false;
-        }
+        crate::app::switch_takeover(self.takeover, |err| {
+            crate::app::settings_reload();
+            if let Some(err) = err {
+                crate::ui::dialogs::show(crate::app::settings_win(), "Couldn't change the Explorer setting", &err, "OK", None, |_| {});
+            }
+        });
     }
 
     /// Row: a Border with BorderThickness 0,0,0,1 (#2E343C, the separator under it), Padding 0,13,0,13 unless given.
@@ -665,7 +667,7 @@ impl Content for SettingsContent {
                 win::shell_open("explorer.exe", Some(&format!("\"{}\"", d.display())));
             }
             ABOUT => crate::ui::dialogs::about(Some(h.win)),
-            HISTORY => crate::app::show_history(Some(h.win)),
+            HISTORY => crate::app::show_history(),
             UPD_CHECK => {
                 self.update_check = !self.update_check;
                 self.changed();

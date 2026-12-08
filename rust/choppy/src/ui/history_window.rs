@@ -37,13 +37,13 @@ pub struct HistoryContent {
 }
 
 impl HistoryContent {
-    fn new() -> HistoryContent {
-        HistoryContent { entries: history::load(), scroll: 0.0, grab: None, icon: None }
+    fn new(entries: Vec<Entry>) -> HistoryContent {
+        HistoryContent { entries, scroll: 0.0, grab: None, icon: None }
     }
 
-    /// Reads the history again (a copy ended while it was open).
-    pub fn reload(&mut self, h: &mut Host) {
-        self.entries = history::load();
+    /// The history read again (a copy ended while it was open).
+    pub fn reload(&mut self, h: &mut Host, entries: Vec<Entry>) {
+        self.entries = entries;
         h.fit(self);
         h.invalidate();
     }
@@ -194,17 +194,25 @@ impl Content for HistoryContent {
             CLEAR => {
                 crate::ui::dialogs::ask(Some(h.win), "Clear the copy history?", "The list of past copies goes. The copied files stay where they are.", "Clear", "Keep it", |yes| {
                     if yes {
-                        history::clear();
-                        crate::app::history_changed();
+                        // the records go on a thread (the disk can be busy with a copy)
+                        crate::app::off_thread("History", history::clear, |_| crate::app::history_changed());
                     }
                 });
             }
             _ if (RETRY..RETRY + 1000).contains(&id) => {
-                let Some(e) = self.entries.get((id - RETRY) as usize) else { return };
-                match history::retry_spec(e) {
+                let Some(e) = self.entries.get((id - RETRY) as usize).cloned() else { return };
+                // its failed files are read on a thread (the disk can be busy with a copy)
+                crate::app::off_thread("History", move || history::retry_spec(&e), |spec| match spec {
                     Some(spec) => crate::app::retry_from_history(spec),
-                    None => crate::ui::dialogs::show(Some(h.win), "Nothing to retry", "This copy's list of failed files is gone.", "OK", None, |_| {}),
-                }
+                    None => crate::ui::dialogs::show(
+                        crate::app::with(|a| a.history.clone()).flatten().and_then(|w| w.try_borrow().ok().map(|w| w.host.win)),
+                        "Nothing to retry",
+                        "This copy's list of failed files is gone.",
+                        "OK",
+                        None,
+                        |_| {},
+                    ),
+                });
             }
             _ if (OPEN..OPEN + 1000).contains(&id) => {
                 let Some(e) = self.entries.get((id - OPEN) as usize) else { return };
@@ -253,12 +261,12 @@ impl Content for HistoryContent {
 }
 
 /// Makes the history window and shows it (on its owner, Settings).
-pub fn create(owner: Option<Win>) -> Option<Rc<RefCell<HistoryWindow>>> {
+pub fn create(owner: Option<Win>, entries: Vec<Entry>) -> Option<Rc<RefCell<HistoryWindow>>> {
     let g = crate::app::gfx();
     let owner = owner.filter(|o| o.is_visible());
     let park = crate::testhook::park();
     let spec = Spec { title: "Choppy copy history".into(), owner, taskbar: !park, ..Default::default() };
-    let w = Window::create(&g, &spec, Sizing::ContentHeight(560.0), 46.0, HistoryContent::new())?;
+    let w = Window::create(&g, &spec, Sizing::ContentHeight(560.0), 46.0, HistoryContent::new(entries))?;
     {
         let mut m = w.borrow_mut();
         let Window { host, c } = &mut *m;

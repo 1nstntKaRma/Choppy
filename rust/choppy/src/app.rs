@@ -52,6 +52,8 @@ pub struct App {
     /// a copy window was built in this process: the next ones come up at once (see schedule_warm_up)
     pub window_built: bool,
     pub resume_offered: bool,
+    /// work on a thread that ends in a window (a paste being read): Choppy doesn't close meanwhile
+    pub waiting: usize,
 }
 
 thread_local! {
@@ -238,6 +240,7 @@ pub fn run(args: &[WString], mutex: crate::sys::NamedMutex, pipe_name: &str, ele
             quit_requested: false,
             window_built: false,
             resume_offered: false,
+            waiting: 0,
         })
     });
     crate::instance::listen(pipe_name, |a| win::post(Box::new(move || handle_args(&a))));
@@ -299,6 +302,8 @@ pub fn run(args: &[WString], mutex: crate::sys::NamedMutex, pipe_name: &str, ele
     let app = APP.with(|a| a.borrow_mut().take());
     drop(app);
     win::tray_remove();
+    // the taskbar's thread hands that to Explorer (a hung Explorer doesn't keep Choppy from ending)
+    win::taskbar_flush(1500);
     mutex.release(); // one Choppy per user until here
     drop(mutex);
     code
@@ -417,9 +422,12 @@ pub fn handle_args(args: &[WString]) {
         "--resume" => offer_resume(),
         "--takeover" => {
             let on = args.get(1).is_some_and(|a| a.eq_ignore_case_str("on"));
-            if let Some(err) = takeover::set(on) {
-                dialogs::show(None, "Couldn't change the Explorer setting", &err, "OK", None, |_| {});
-            }
+            switch_takeover(on, |err| {
+                settings_reload();
+                if let Some(err) = err {
+                    dialogs::show(None, "Couldn't change the Explorer setting", &err, "OK", None, |_| {});
+                }
+            });
         }
         "--menu" => {
             takeover::ensure_menu();
@@ -486,21 +494,62 @@ fn new_spec(op: OpKind, sources: &[WString], dest: &WString, origin: &str) -> Op
     (!spec.sources.is_empty() && !spec.dest.is_empty()).then_some(spec)
 }
 
-/// Pastes the files on the clipboard into a folder (right-click "Paste with Choppy").
+/// Pastes the files on the clipboard into a folder (right-click "Paste with Choppy", Chopping Trees' Ctrl+V). The
+/// clipboard is read on a thread (another program can hold it for a moment, and the program that put the files there
+/// is asked for them): the UI thread never waits for it.
 pub fn paste_into(dest: Option<&WString>, origin: &str) {
-    let dest = dest.filter(|d| !d.is_empty());
-    let files = if dest.is_some() { clipboard_files::read() } else { None };
-    let (Some(dest), Some(f)) = (dest, files) else {
-        dialogs::show(main_win(), "Nothing to paste", "Copy or cut some files first, then paste them here.", "OK", None, |_| {});
+    let Some(dest) = dest.filter(|d| !d.is_empty()).cloned() else {
+        nothing_to_paste();
         return;
     };
-    let Some(spec) = new_spec(if f.moved { OpKind::Move } else { OpKind::Copy }, &f.files, dest, origin) else { return };
+    let origin = origin.to_string();
+    off_thread("Paste", clipboard_files::read, move |files| match files {
+        Some(f) => {
+            paste_files(f, &dest, &origin);
+        }
+        None => nothing_to_paste(),
+    });
+}
+
+fn nothing_to_paste() {
+    dialogs::show(main_win(), "Nothing to paste", "Copy or cut some files first, then paste them here.", "OK", None, |_| {});
+}
+
+/// The files read from the clipboard go to `dest`: the copy starts, its window comes up on top. Files that were cut are
+/// pasted once, as in Explorer (the clipboard is emptied unless it changed since).
+fn paste_files(f: clipboard_files::Files, dest: &WString, origin: &str) -> bool {
+    let Some(spec) = new_spec(if f.moved { OpKind::Move } else { OpKind::Copy }, &f.files, dest, origin) else { return false };
     manager().enqueue(spec);
-    show_main(true); // a new copy (running or queued): the window comes up on top
-    // like Explorer: files that were cut are pasted once
+    show_main(true);
     if f.moved && !app_paths::test_mode() {
-        crate::sys::clipboard_clear();
+        clipboard_files::empty_later(f.seq);
     }
+    true
+}
+
+/// Runs `work` on a thread named `name`, then `then` with its answer on the UI thread (a panic in `work` = its
+/// default). Choppy doesn't close while it waits (maybe_exit).
+pub fn off_thread<T: Send + Default + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'static, then: impl FnOnce(T) + Send + 'static) {
+    with(|a| a.waiting += 1);
+    // kept here too: when no thread can be had, it runs here after all
+    let job = Arc::new(std::sync::Mutex::new(Some((work, then))));
+    let j = job.clone();
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let Some((work, then)) = j.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
+        win::post(Box::new(move || off_thread_done(then, t)));
+    });
+    if spawned.is_err()
+        && let Some((work, then)) = job.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        off_thread_done(then, work());
+    }
+}
+
+fn off_thread_done<T>(then: impl FnOnce(T), t: T) {
+    with(|a| a.waiting = a.waiting.saturating_sub(1));
+    then(t);
+    maybe_exit();
 }
 
 /// Files dragged in Explorer and dropped on a folder, Choppy's to copy or move (on the UI thread).
@@ -510,9 +559,45 @@ fn on_explorer_drop(files: Vec<WString>, dest: WString, moved: bool) {
     show_main(true);
 }
 
-/// The Ctrl+V hook took a paste in this Explorer window (on the UI thread).
+/// What the paste thread found for a Ctrl+V in Explorer (see on_explorer_paste).
+#[derive(Default)]
+enum ExplorerPaste {
+    /// Explorer pastes it itself (why, for the log)
+    #[default]
+    Windows,
+    WindowsBecause(&'static str),
+    Files(WString, clipboard_files::Files),
+}
+
+/// The Ctrl+V hook took a paste in this Explorer window (on the UI thread). Which folder the window shows is asked of
+/// Explorer, and the files are read from the clipboard, on a thread of its own: Explorer can be busy for a moment and
+/// another program can hold the clipboard - the UI thread never waits for either. Then the copy starts here.
 fn on_explorer_paste(explorer_window: isize) {
-    // the folder the window shows (asked of Explorer itself; it can be slow or busy for a moment: asked again)
+    off_thread("Explorer paste", move || explorer_paste_lookup(explorer_window), |found| match found {
+        ExplorerPaste::Files(dest, f) => {
+            let n = f.files.len();
+            let what = format!("Choppy: {}{n}{} to {dest}", if f.moved { "move " } else { "copy " }, if n == 1 { " item" } else { " items" });
+            if paste_files(f, &dest, "Explorer") {
+                paste_log::write(&format!("{what} (window up {} ms after the key)", paste_hook::ms_since_press()));
+            } else {
+                paste_log::write(&what);
+            }
+        }
+        ExplorerPaste::WindowsBecause(why) => {
+            paste_log::write(why);
+            paste_hook::replay_paste();
+        }
+        ExplorerPaste::Windows => {
+            paste_log::write("Pasted by Windows: the folder or the files couldn't be read");
+            paste_hook::replay_paste();
+        }
+    });
+}
+
+/// On the paste thread: the folder the Explorer window shows (asked of Explorer itself; it can be slow or busy for a
+/// moment: asked again), then the files on the clipboard.
+fn explorer_paste_lookup(explorer_window: isize) -> ExplorerPaste {
+    crate::sys::com_init_sta();
     let mut dest = None;
     let mut is_virtual = false;
     for i in 0..3 {
@@ -529,35 +614,16 @@ fn on_explorer_paste(explorer_window: isize) {
     }
     let Some(dest) = dest else {
         // This PC, Libraries, a zip folder...: Explorer's own paste
-        paste_log::write(if is_virtual {
+        return ExplorerPaste::WindowsBecause(if is_virtual {
             "Pasted by Windows: the window shows a place that isn't a folder (This PC, a library, a zip...)"
         } else {
             "Pasted by Windows: Explorer didn't say which folder the window shows"
         });
-        paste_hook::replay_paste();
-        return;
     };
-    let (files, busy) = clipboard_files::read_busy();
-    let Some(f) = files else {
-        paste_log::write(if busy {
-            "Pasted by Windows: another program kept the clipboard open"
-        } else {
-            "Pasted by Windows: no files on the clipboard any more"
-        });
-        paste_hook::replay_paste();
-        return;
-    };
-    let n = f.files.len();
-    let what = format!("Choppy: {}{n}{} to {dest}", if f.moved { "move " } else { "copy " }, if n == 1 { " item" } else { " items" });
-    let Some(spec) = new_spec(if f.moved { OpKind::Move } else { OpKind::Copy }, &f.files, &dest, "Explorer") else {
-        paste_log::write(&what);
-        return;
-    };
-    manager().enqueue(spec);
-    show_main(true);
-    paste_log::write(&format!("{what} (window up {} ms after the key)", paste_hook::ms_since_press()));
-    if f.moved && !app_paths::test_mode() {
-        crate::sys::clipboard_clear();
+    match clipboard_files::read_busy() {
+        (Some(f), _) => ExplorerPaste::Files(dest, f),
+        (None, true) => ExplorerPaste::WindowsBecause("Pasted by Windows: another program kept the clipboard open"),
+        (None, false) => ExplorerPaste::WindowsBecause("Pasted by Windows: no files on the clipboard any more"),
     }
 }
 
@@ -682,16 +748,22 @@ pub fn show_benchmark() {
     }
 }
 
-/// The settings window shows the settings as they are now (the copy window's quick toggles changed them).
+/// The settings window shows the settings as they are now (the copy window's quick toggles changed them, or the
+/// Default file manager switch finished).
 pub fn settings_reload() {
-    let Some(s) = with(|a| a.settings.clone()).flatten() else { return };
-    let r = s.try_borrow_mut();
-    if let Ok(mut s) = r {
-        let Window { host, c } = &mut *s;
+    with_settings(|c, host| {
         let f = host.ui.focus;
         c.reload(f);
         host.invalidate();
+    });
+}
+
+/// Runs `f` on the settings window (see with_sizeup).
+pub fn with_settings(f: impl FnOnce(&mut crate::ui::settings_window::SettingsContent, &mut crate::ui::host::Host) + 'static) {
+    thread_local! {
+        static LATER: RefCell<Later<crate::ui::settings_window::SettingsContent>> = RefCell::new(Later::default());
     }
+    in_order(&LATER, || with(|a| a.settings.clone()).flatten(), Box::new(f));
 }
 
 pub fn register_dialog(w: Rc<RefCell<DialogWindow>>) {
@@ -769,11 +841,67 @@ pub fn sizeup_closed() {
     }));
 }
 
-pub fn with_sizeup(f: impl FnOnce(&mut crate::ui::sizeup_window::SizeupContent, &mut crate::ui::host::Host)) {
-    let Some(w) = with(|a| a.sizeup.clone()).flatten() else { return };
-    if let Ok(mut m) = w.try_borrow_mut() {
+/// Runs `f` on the Chopping Trees window: at once, or - while the window is busy with something of its own - right
+/// after it, in the order asked (what its threads found is never lost).
+pub fn with_sizeup(f: impl FnOnce(&mut crate::ui::sizeup_window::SizeupContent, &mut crate::ui::host::Host) + 'static) {
+    thread_local! {
+        static LATER: RefCell<Later<crate::ui::sizeup_window::SizeupContent>> = RefCell::new(Later::default());
+    }
+    in_order(&LATER, || with(|a| a.sizeup.clone()).flatten(), Box::new(f));
+}
+
+/// Work for one window kept in the order it came while the window is busy (see in_order): each for the window that
+/// was open when it was asked (a window opened since doesn't get it).
+pub struct Later<C> {
+    work: std::collections::VecDeque<(usize, Box<dyn FnOnce(&mut C, &mut crate::ui::host::Host)>)>,
+    armed: bool,
+}
+
+impl<C> Default for Later<C> {
+    fn default() -> Self {
+        Later { work: Default::default(), armed: false }
+    }
+}
+
+/// How soon a busy window is tried again (ms).
+const BUSY_AGAIN_MS: u32 = 15;
+
+/// Runs `f` on the window `get` finds: at once when the window is free and nothing waits before it, else kept and run
+/// (in order) as soon as the window is free - a window is busy only while its own handler runs (a menu or a dialog of
+/// its own can be open then), so nothing a thread sends it is dropped. Without the window the work goes.
+fn in_order<C: crate::ui::host::Content + 'static>(
+    later: &'static std::thread::LocalKey<RefCell<Later<C>>>,
+    get: fn() -> Option<Rc<RefCell<Window<C>>>>,
+    f: Box<dyn FnOnce(&mut C, &mut crate::ui::host::Host)>,
+) {
+    let Some(w) = get() else { return };
+    later.with(|l| l.borrow_mut().work.push_back((Rc::as_ptr(&w) as usize, f)));
+    run_later(later, get);
+}
+
+fn run_later<C: crate::ui::host::Content + 'static>(later: &'static std::thread::LocalKey<RefCell<Later<C>>>, get: fn() -> Option<Rc<RefCell<Window<C>>>>) {
+    let Some(w) = get() else {
+        later.with(|l| l.borrow_mut().work.clear());
+        return;
+    };
+    let this = Rc::as_ptr(&w) as usize;
+    loop {
+        let Ok(mut m) = w.try_borrow_mut() else {
+            // busy: tried again in a moment (once, however much waits)
+            if !later.with(|l| std::mem::replace(&mut l.borrow_mut().armed, true)) {
+                win::after(
+                    BUSY_AGAIN_MS,
+                    Box::new(move || {
+                        later.with(|l| l.borrow_mut().armed = false);
+                        run_later(later, get);
+                    }),
+                );
+            }
+            return;
+        };
+        let Some((at, f)) = later.with(|l| l.borrow_mut().work.pop_front()) else { return };
         let Window { host, c } = &mut *m;
-        if !host.closed {
+        if at == this && !host.closed {
             f(c, host);
         }
     }
@@ -781,16 +909,23 @@ pub fn with_sizeup(f: impl FnOnce(&mut crate::ui::sizeup_window::SizeupContent, 
 
 // ================= copy history (Settings > Copy history) =================
 
-pub fn show_history(owner: Option<Win>) {
+/// The copy history (Settings > Copy history), over the Settings window when it is open. Its records are read on a
+/// thread (the disk can be busy with a copy); the window comes once they are.
+pub fn show_history() {
     if let Some(w) = with(|a| a.history.clone()).flatten() {
         if let Ok(w) = w.try_borrow() {
             w.host.win.activate();
         }
         return;
     }
-    if let Some(w) = history_window::create(owner) {
-        with(|a| a.history = Some(w));
-    }
+    off_thread("History", crate::history::load, |entries| {
+        if with(|a| a.history.is_some()).unwrap_or(false) {
+            return;
+        }
+        if let Some(w) = history_window::create(settings_win(), entries) {
+            with(|a| a.history = Some(w));
+        }
+    });
 }
 
 pub fn history_closed() {
@@ -800,18 +935,22 @@ pub fn history_closed() {
     }));
 }
 
-/// A copy ended (its record is on the disk) or the history was cleared: an open history window shows it.
+/// A copy ended (its record is on the disk) or the history was cleared: an open history window shows it (read on a
+/// thread).
 pub fn history_changed() {
-    win::post_local(Box::new(|| {
+    if with(|a| a.history.is_none()).unwrap_or(true) {
+        return;
+    }
+    off_thread("History", crate::history::load, |entries| {
         if let Some(w) = with(|a| a.history.clone()).flatten()
             && let Ok(mut w) = w.try_borrow_mut()
         {
             let Window { host, c } = &mut *w;
             if !host.closed {
-                c.reload(host);
+                c.reload(host, entries);
             }
         }
-    }));
+    });
 }
 
 /// The history's Retry: the failed files of that copy, copied again.
@@ -876,7 +1015,7 @@ pub fn maybe_exit() {
         gfx().forget_texts();
     }
     let quit = with(|a| {
-        if a.resident || a.manager.busy() {
+        if a.resident || a.manager.busy() || a.waiting > 0 {
             return false;
         }
         if !a.mains.is_empty() || a.settings.is_some() || a.history.is_some() || a.bench.is_some() || a.sizeup.is_some() || !a.dialogs.is_empty() || a.conflict.is_some() {
@@ -931,26 +1070,20 @@ fn open_conflict(inc: Incoming, tx: mpsc::Sender<ConflictAnswer>, job: &Arc<Copy
     }
 }
 
-/// Runs `f` on the open conflict window (its compare and thumbnail threads report through here).
-pub fn with_conflict(f: impl FnOnce(&mut crate::ui::conflict_window::ConflictContent, &mut crate::ui::host::Host)) {
-    let Some(w) = with(|a| a.conflict.clone()).flatten() else { return };
-    if let Ok(mut m) = w.try_borrow_mut() {
-        let Window { host, c } = &mut *m;
-        if !host.closed {
-            f(c, host);
-        }
+/// Runs `f` on the open conflict window (its compare and thumbnail threads report through here; see with_sizeup).
+pub fn with_conflict(f: impl FnOnce(&mut crate::ui::conflict_window::ConflictContent, &mut crate::ui::host::Host) + 'static) {
+    thread_local! {
+        static LATER: RefCell<Later<crate::ui::conflict_window::ConflictContent>> = RefCell::new(Later::default());
     }
+    in_order(&LATER, || with(|a| a.conflict.clone()).flatten(), Box::new(f));
 }
 
-/// Runs `f` on the Benchmark window (its worker and scans report through here).
-pub fn with_bench(f: impl FnOnce(&mut crate::ui::bench_window::BenchContent, &mut crate::ui::host::Host)) {
-    let Some(w) = with(|a| a.bench.clone()).flatten() else { return };
-    if let Ok(mut m) = w.try_borrow_mut() {
-        let Window { host, c } = &mut *m;
-        if !host.closed {
-            f(c, host);
-        }
+/// Runs `f` on the Benchmark window (its worker and scans report through here; see with_sizeup).
+pub fn with_bench(f: impl FnOnce(&mut crate::ui::bench_window::BenchContent, &mut crate::ui::host::Host) + 'static) {
+    thread_local! {
+        static LATER: RefCell<Later<crate::ui::bench_window::BenchContent>> = RefCell::new(Later::default());
     }
+    in_order(&LATER, || with(|a| a.bench.clone()).flatten(), Box::new(f));
 }
 
 pub fn conflict_closed() {
@@ -1093,11 +1226,15 @@ pub fn quit_from_tray() {
         drag_hook::stop();
         win::tray_remove();
         with(|a| a.tray = false);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while m.running().iter().any(|c| !c.is_finished()) && std::time::Instant::now() < deadline {
-            crate::sys::sleep_ms(50);
+        // the copies stop (5 s at most) while the windows go on answering
+        fn quit_once_stopped(deadline: std::time::Instant) {
+            if manager().running().iter().any(|c| !c.is_finished()) && std::time::Instant::now() < deadline {
+                win::after(50, Box::new(move || quit_once_stopped(deadline)));
+            } else {
+                win::quit(0);
+            }
         }
-        win::quit(0);
+        quit_once_stopped(std::time::Instant::now() + std::time::Duration::from_secs(5));
     };
     if manager().busy() {
         dialogs::ask(main_win(), "Quit Choppy?", "A copy is still running. Quitting cancels it (files already copied stay).", "Quit", "Keep copying", move |yes| {
@@ -1115,6 +1252,55 @@ pub fn quit_for_test() {
     with(|a| a.quit_requested = true);
     manager().cancel_all();
     win::quit(0);
+}
+
+/// Default file manager wanted on (2) / off (1) by a click still being carried out; 0 = none.
+static TAKEOVER_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Default file manager on/off from Settings, the tray's menu or the command line. The switch itself runs on a thread
+/// (turning it on asks Ultracopier to quit and waits for it, seconds at worst); then this Choppy follows it (its tray,
+/// its Ctrl+V hook) and `then` gets what went wrong (None = it worked), on the UI thread. Quick clicks: the last one
+/// decides, the ones before it are left out.
+pub fn switch_takeover(on: bool, then: impl FnOnce(Option<String>) + Send + 'static) {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let me = LATEST.fetch_add(1, SeqCst) + 1;
+    TAKEOVER_ASKED.store(if on { 2 } else { 1 }, SeqCst);
+    off_thread(
+        "Takeover",
+        move || {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            if LATEST.load(SeqCst) != me {
+                return None;
+            }
+            takeover::switch(on)
+        },
+        move |err| {
+            if LATEST.load(SeqCst) != me {
+                return;
+            }
+            TAKEOVER_ASKED.store(0, SeqCst);
+            if err.is_none() {
+                apply_takeover();
+            }
+            then(err);
+        },
+    );
+}
+
+/// Default file manager as the last click asked, while it is still being carried out.
+pub fn takeover_asked() -> Option<bool> {
+    match TAKEOVER_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Default file manager as the last click asked (while it is still being carried out), else as the settings say.
+pub fn takeover_wanted() -> bool {
+    takeover_asked().unwrap_or_else(|| Settings::current().explorer_takeover)
 }
 
 /// The takeover as the settings say now: on = in the tray watching Ctrl+V (the hook, a quick first window); off = the

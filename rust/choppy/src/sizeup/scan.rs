@@ -14,7 +14,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::mft::Progress;
@@ -64,14 +64,33 @@ const HOLD_MAX: f64 = 10.0;
 /// drive (the administrator Choppy can take a second or two to get going).
 const TABLE_STUCK: f64 = 8.0;
 
+/// Places whose drives answer within this long start together (their tables read in one go); a drive that answers
+/// later starts on its own once it does.
+const LOOK_WAIT: Duration = Duration::from_millis(1500);
+
+/// What a place's drive is like: looked at once the scan has started, on a thread (see Scan::start_soon).
+#[derive(Clone, Copy, Default)]
+struct Kind {
+    /// how its drive's table can read it (None = it is only listed)
+    job: Option<Job>,
+    slow_seek: bool,
+    /// the administrator Choppy can list its folders closed to the user's account
+    ask: bool,
+    /// on a drive of this PC
+    local: bool,
+    /// how many threads its drive wants (threads_of)
+    threads: usize,
+}
+
 /// One place scanned (one of the folders / drives asked for).
 struct Place {
     /// its folder in the tree
     dir: u32,
     path: Vec<u16>,
-    /// how its drive's table can read it (None = it is only listed)
-    job: Option<Job>,
-    slow_seek: bool,
+    /// its drive, once looked at (until then: nothing known, nothing started)
+    kind: OnceLock<Kind>,
+    /// when it started being read (ms after the scan started: once its drive answered)
+    launched_at: AtomicU64,
     listing: AtomicBool,
     /// its folders being listed or waiting for a thread
     list_left: AtomicUsize,
@@ -86,19 +105,27 @@ struct Place {
     progress: Arc<Progress>,
     /// its folders Windows wouldn't list
     unread: AtomicU64,
-    /// its folders closed to the user's account; whether the administrator Choppy can list them, and was asked to
+    /// its folders closed to the user's account, and whether the administrator Choppy was asked to list them
     closed: Mutex<Vec<u32>>,
-    ask: bool,
     asked: AtomicBool,
-    /// on a drive of this PC
-    local: bool,
     closed_progress: Arc<Progress>,
     /// its folders another program keeps to itself (the listing failed with a sharing violation)
     held: Mutex<Vec<u32>>,
 }
 
+impl Place {
+    fn kind(&self) -> Kind {
+        self.kind.get().copied().unwrap_or_default()
+    }
+    fn job(&self) -> Option<Job> {
+        self.kind.get().and_then(|k| k.job)
+    }
+}
+
 pub struct Scan {
     pub tree: Mutex<Tree>,
+    /// the scan's own changes to the tree: a listing's folders go in sharing it, a drive's table result alone (put_in)
+    edit: RwLock<()>,
     queue: Mutex<Vec<Task>>,
     wake: Condvar,
     /// folders handed out and not finished yet, and places without their result yet
@@ -108,7 +135,10 @@ pub struct Scan {
     started: Instant,
     /// the scan's time in µs once every thread has ended (0 = running)
     ended_us: AtomicU64,
-    pub threads: usize,
+    /// threads started (see threads())
+    threads: AtomicUsize,
+    /// the referee watches the places read from their drives' tables
+    refereed: AtomicBool,
     /// what was scanned (as asked)
     pub roots: Vec<WString>,
     places: Vec<Place>,
@@ -129,9 +159,26 @@ struct Seen {
 }
 
 impl Scan {
-    /// Starts scanning these folders / drives (several = "My Computer" above them) with `threads` threads.
+    /// Starts scanning these folders / drives (several = "My Computer" above them) with `threads` threads, the drives
+    /// looked at here first (the command line, the administrator Choppy, a rescan after a delete: not the UI thread).
     pub fn start(roots: &[WString], threads: usize) -> Arc<Scan> {
-        let threads = threads.clamp(1, 64);
+        let scan = Self::new(roots);
+        scan.begin(Some(threads.clamp(1, 64)));
+        scan
+    }
+
+    /// The window's: returns at once (the scan shows its places), the drives are looked at and the scan started on a
+    /// thread of its own - a network drive asleep or gone, or a hard disk spinning up, can take seconds to answer.
+    pub fn start_soon(roots: &[WString]) -> Arc<Scan> {
+        let scan = Self::new(roots);
+        let s = scan.clone();
+        if std::thread::Builder::new().name("Size up start".into()).spawn(move || s.begin(None)).is_err() {
+            scan.begin(None);
+        }
+        scan
+    }
+
+    fn new(roots: &[WString]) -> Arc<Scan> {
         let several = roots.len() > 1;
         let shown = |r: &WString| paths::to_short(&paths::to_long(r));
         let mut tree = Tree::new(&if several { WString::from("My Computer") } else { shown(&roots[0]) }, several);
@@ -157,13 +204,11 @@ impl Scan {
             } else {
                 0
             };
-            let long = paths::to_long(r);
-            let job = table::usable(r);
             places.push(Place {
                 dir,
-                slow_seek: job.is_some() && volume_probe::probe(&long).is_slow_seek(),
-                path: long.units().to_vec(),
-                job,
+                path: paths::to_long(r).units().to_vec(),
+                kind: OnceLock::new(),
+                launched_at: AtomicU64::new(0),
                 listing: AtomicBool::new(false),
                 list_left: AtomicUsize::new(0),
                 listed: AtomicBool::new(false),
@@ -174,50 +219,138 @@ impl Scan {
                 progress: Arc::new(Progress::default()),
                 unread: AtomicU64::new(0),
                 closed: Mutex::new(Vec::new()),
-                ask: table::closed_listable(r),
-                local: table::on_this_pc(r),
                 asked: AtomicBool::new(false),
                 closed_progress: Arc::new(Progress::default()),
                 held: Mutex::new(Vec::new()),
             });
         }
-        let scan = Arc::new(Scan {
+        Arc::new(Scan {
             tree: Mutex::new(tree),
+            edit: RwLock::new(()),
             outstanding: AtomicUsize::new(places.len()),
             queue: Mutex::new(Vec::new()),
             wake: Condvar::new(),
-            workers: AtomicUsize::new(threads),
+            workers: AtomicUsize::new(0),
             canceled: AtomicBool::new(false),
             started: Instant::now(),
             ended_us: AtomicU64::new(0),
-            threads,
+            threads: AtomicUsize::new(0),
+            refereed: AtomicBool::new(false),
             roots: roots.to_vec(),
             places,
             late: crate::sys::now_file_time() + 864_000_000_000,
-        });
-        for i in 0..threads {
-            let s = scan.clone();
+        })
+    }
+
+    /// Looks at each place's drive, then starts reading the places: the ones that answer within a moment together
+    /// (their drives' tables read in one go), one that answers later on its own as soon as it does. `threads` = how
+    /// many threads read (None: as many as the places' drives want).
+    fn begin(self: &Arc<Self>, threads: Option<usize>) {
+        let n = self.places.len();
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        if n == 1 {
+            self.look_at(0);
+            let _ = tx.send(0);
+        } else {
+            // each drive on a thread of its own: one slow to answer doesn't hold the others up
+            for i in 0..n {
+                let (s, t) = (self.clone(), tx.clone());
+                let looked = std::thread::Builder::new()
+                    .name(format!("Size up look {i}"))
+                    .spawn(move || {
+                        s.look_at(i);
+                        let _ = t.send(i);
+                    })
+                    .is_ok();
+                if !looked {
+                    self.look_at(i);
+                    let _ = tx.send(i);
+                }
+            }
+        }
+        drop(tx);
+        let mut ready = Vec::new();
+        let until = Instant::now() + LOOK_WAIT;
+        while ready.len() < n {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(i) => ready.push(i),
+                Err(_) => break,
+            }
+        }
+        let want = |list: &[usize]| list.iter().map(|&i| self.places[i].kind().threads).max().filter(|&t| t > 0);
+        let first = threads.unwrap_or_else(|| want(&ready).unwrap_or_else(default_threads));
+        self.add_workers(first);
+        self.launch(&ready);
+        // the rest as each answers (a network drive may want more threads than the drives before it)
+        for i in rx {
+            if self.canceled() {
+                break;
+            }
+            if threads.is_none() {
+                let more = self.places[i].kind().threads.min(64).saturating_sub(self.threads.load(SeqCst));
+                if more > 0 {
+                    self.add_workers(more);
+                }
+            }
+            self.launch(&[i]);
+        }
+    }
+
+    /// What place `i`'s drive is like (see Kind).
+    fn look_at(&self, i: usize) {
+        let r = &self.roots[i];
+        let k = catch_unwind(AssertUnwindSafe(|| {
+            let v = volume_probe::probe(&paths::to_long(r));
+            let job = table::usable(r);
+            Kind { job, slow_seek: job.is_some() && v.is_slow_seek(), ask: table::closed_listable(r), local: table::on_this_pc(r), threads: threads_of(&v) }
+        }))
+        .unwrap_or(Kind { threads: default_threads(), ..Kind::default() });
+        let _ = self.places[i].kind.set(k);
+    }
+
+    /// `k` more threads read.
+    fn add_workers(self: &Arc<Self>, k: usize) {
+        let first = self.threads.fetch_add(k, SeqCst);
+        self.workers.fetch_add(k, SeqCst);
+        for i in first..first + k {
+            let s = self.clone();
             let ok = std::thread::Builder::new().name(format!("Size up {i}")).spawn(move || s.worker()).is_ok();
             if !ok {
-                scan.worker_ended();
+                self.worker_ended();
             }
         }
-        // whole drives from their tables first (all in one go), the rest listed first
-        let drives: Vec<usize> = (0..scan.places.len()).filter(|&i| scan.places[i].job.is_some_and(|j| j.folder.is_none())).collect();
-        scan.start_reading(&drives);
-        for i in 0..scan.places.len() {
+    }
+
+    /// Starts reading these places (their drives looked at): whole drives from their tables first (all in one go),
+    /// the rest listed first.
+    fn launch(self: &Arc<Self>, list: &[usize]) {
+        if self.canceled() || list.is_empty() {
+            return;
+        }
+        let at = self.started.elapsed().as_millis() as u64;
+        for &i in list {
+            self.places[i].launched_at.store(at, SeqCst);
+        }
+        let drives: Vec<usize> = list.iter().copied().filter(|&i| self.places[i].job().is_some_and(|j| j.folder.is_none())).collect();
+        self.start_reading(&drives);
+        for &i in list {
             if !drives.contains(&i) {
-                scan.start_listing(i);
+                self.start_listing(i);
             }
         }
-        if scan.places.iter().any(|p| p.job.is_some()) {
-            let s = scan.clone();
+        if list.iter().any(|&i| self.places[i].job().is_some()) && !self.refereed.swap(true, SeqCst) {
+            let s = self.clone();
             if std::thread::Builder::new().name("Size up referee".into()).spawn(move || s.referee()).is_err() {
-                // without it: every place is listed (a reading still running can win)
-                (0..scan.places.len()).for_each(|i| scan.start_listing(i));
+                // without it: these places are listed (a reading still running can win)
+                self.refereed.store(false, SeqCst);
+                list.iter().for_each(|&i| self.start_listing(i));
             }
         }
-        scan
+    }
+
+    /// How many threads read now (more can join for a place whose drive answered late).
+    pub fn threads(&self) -> usize {
+        self.threads.load(SeqCst)
     }
 
     fn start_listing(&self, i: usize) {
@@ -235,7 +368,7 @@ impl Scan {
     /// Starts reading these places from their drives' tables (the ones that can be and aren't yet).
     fn start_reading(self: &Arc<Self>, which: &[usize]) {
         let which: Vec<usize> =
-            which.iter().copied().filter(|&i| self.places[i].job.is_some() && self.places[i].reading.compare_exchange(NEVER, RUNNING, SeqCst, SeqCst).is_ok()).collect();
+            which.iter().copied().filter(|&i| self.places[i].job().is_some() && self.places[i].reading.compare_exchange(NEVER, RUNNING, SeqCst, SeqCst).is_ok()).collect();
         if which.is_empty() {
             return;
         }
@@ -245,10 +378,10 @@ impl Scan {
         for &i in &which {
             let p = &self.places[i];
             p.reading_at.store(at, SeqCst);
-            if p.slow_seek && p.job.is_some_and(|j| j.folder.is_some()) && !p.listed.load(SeqCst) {
+            if p.kind().slow_seek && p.job().is_some_and(|j| j.folder.is_some()) && !p.listed.load(SeqCst) {
                 p.hold.store(true, SeqCst);
             }
-            jobs.extend(p.job);
+            jobs.extend(p.job());
             progress.push(p.progress.clone());
         }
         let s = self.clone();
@@ -259,20 +392,22 @@ impl Scan {
     fn referee(self: Arc<Self>) {
         while !self.canceled() && self.places.iter().any(|p| p.winner.load(SeqCst) == OPEN) {
             std::thread::sleep(Duration::from_millis(25));
-            let e = self.started.elapsed().as_secs_f64();
+            let now = self.started.elapsed().as_secs_f64();
             for (i, p) in self.places.iter().enumerate() {
-                let Some(job) = p.job else { continue };
+                let Some(job) = p.job() else { continue };
                 if p.winner.load(SeqCst) != OPEN {
                     continue;
                 }
                 let reading = p.reading.load(SeqCst);
-                let since = e - p.reading_at.load(SeqCst) as f64 / 1000.0;
+                let since = now - p.reading_at.load(SeqCst) as f64 / 1000.0;
+                // how long the place has been read (it starts once its drive has answered)
+                let e = now - p.launched_at.load(SeqCst) as f64 / 1000.0;
                 if job.folder.is_none() {
                     if reading == RUNNING && !p.listing.load(SeqCst) && e >= TABLE_STUCK {
                         self.start_listing(i);
                     }
                 } else {
-                    if p.slow_seek && reading == NEVER && e >= FOLDER_WAIT && !p.listed.load(SeqCst) {
+                    if p.kind().slow_seek && reading == NEVER && e >= FOLDER_WAIT && !p.listed.load(SeqCst) {
                         self.start_reading(&[i]);
                     }
                     if reading == RUNNING && since > HOLD_MAX {
@@ -298,19 +433,7 @@ impl Scan {
                     return;
                 }
                 p.closed_progress.cancel.store(true, SeqCst);
-                {
-                    let mut t = lock(&self.tree);
-                    if p.dir == 0 && t.dirs.len() == 1 && t.files.is_empty() {
-                        // the whole tree: it takes the place's in one go (keeping the name the root was asked by)
-                        let name = t.name(t.dirs[0].name).to_vec();
-                        let generation = t.generation + 1;
-                        *t = sub;
-                        t.dirs[0].name = t.add_name(&name);
-                        t.generation = generation;
-                    } else {
-                        t.graft(p.dir, &sub);
-                    }
-                }
+                self.put_in(p.dir, sub);
                 self.finish_one();
             }
             Err(_) => {
@@ -321,6 +444,38 @@ impl Scan {
                 }
             }
         }
+    }
+
+    /// A place read from its drive's table goes in place of folder `d`. The tree is held only for a moment, even for a
+    /// whole drive (the window draws from it): the graft is made ready beside it while the other places' listings wait
+    /// (`edit`), made ready again when the tree changed all the same (a delete), and done holding the tree only as a
+    /// last resort.
+    fn put_in(&self, d: u32, sub: Tree) {
+        let _edit = self.edit.write().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut t = lock(&self.tree);
+            if d == 0 && t.dirs.len() == 1 && t.files.is_empty() {
+                // the whole tree: it takes the place's in one go (keeping the name the root was asked by)
+                let name = t.name(t.dirs[0].name).to_vec();
+                let generation = t.generation + 1;
+                let was = std::mem::replace(&mut *t, sub);
+                t.dirs[0].name = t.add_name(&name);
+                t.generation = generation;
+                drop(t);
+                drop(was);
+                return;
+            }
+        }
+        for _ in 0..3 {
+            let mark = lock(&self.tree).mark();
+            let g = Tree::prepare_graft(mark, d, &sub);
+            // what it replaced (or the graft, when the tree changed) is let go after the tree is
+            let r = lock(&self.tree).apply_graft(g);
+            if r.is_ok() {
+                return;
+            }
+        }
+        lock(&self.tree).graft(d, &sub);
     }
 
     /// The place's listing is its result: its table reading stops.
@@ -337,7 +492,7 @@ impl Scan {
     fn listed_one(self: &Arc<Self>, i: usize) {
         let p = &self.places[i];
         if p.list_left.fetch_sub(1, SeqCst) == 1 {
-            let dirs = if p.ask && !self.canceled() && p.winner.load(SeqCst) == OPEN && !p.asked.swap(true, SeqCst) {
+            let dirs = if p.kind().ask && !self.canceled() && p.winner.load(SeqCst) == OPEN && !p.asked.swap(true, SeqCst) {
                 std::mem::take(&mut *lock(&p.closed))
             } else {
                 Vec::new()
@@ -374,6 +529,7 @@ impl Scan {
         if let Ok(sub) = r
             && !self.canceled()
         {
+            let _edit = self.edit.read().unwrap_or_else(|e| e.into_inner());
             let mut t = lock(&self.tree);
             if p.winner.load(SeqCst) != TABLE {
                 let still = sub.dirs.iter().filter(|d| d.flags & (tree::DENIED | tree::FAILED) != 0).count() as u64;
@@ -419,7 +575,7 @@ impl Scan {
     /// Folders closed to the user's account the administrator Choppy wasn't asked to list (on drives of this PC, in
     /// places not read from their table).
     pub fn closed(&self) -> Vec<u32> {
-        self.places.iter().filter(|p| p.local && !p.asked.load(SeqCst) && p.winner.load(SeqCst) != TABLE).flat_map(|p| lock(&p.closed).clone()).collect()
+        self.places.iter().filter(|p| p.kind().local && !p.asked.load(SeqCst) && p.winner.load(SeqCst) != TABLE).flat_map(|p| lock(&p.closed).clone()).collect()
     }
 
     /// A held folder listed again: it goes in place of the empty one. Whether it could be read this time.
@@ -585,6 +741,7 @@ impl Scan {
         let mut newest = 0i64;
         let place = &self.places[task.place as usize];
         {
+            let _edit = self.edit.read().unwrap_or_else(|e| e.into_inner());
             let mut t = lock(&self.tree);
             // its table came first: what was listed of this place is gone already
             if place.winner.load(SeqCst) == TABLE {
@@ -667,19 +824,27 @@ impl Scan {
 /// How many threads read a place at once: many on an SSD or a network share (they wait on the device, not the
 /// CPU), fewer on a hard disk (its head moves for each).
 pub fn threads_for(root: &WString) -> usize {
-    if let Ok(v) = std::env::var("CHOPPY_SIZEUP_THREADS")
-        && let Ok(n) = v.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let v = volume_probe::probe(&paths::to_long(root));
-    if v.is_network() {
+    threads_of(&volume_probe::probe(&paths::to_long(root)))
+}
+
+fn threads_of(v: &volume_probe::VolumeInfo) -> usize {
+    if let Some(n) = threads_asked() {
+        n
+    } else if v.is_network() {
         16
     } else if v.is_slow_seek() {
         8
     } else {
-        (cpus * 2).clamp(8, 32)
+        default_threads()
     }
+}
+
+/// An SSD's (and a drive's whose kind couldn't be told).
+fn default_threads() -> usize {
+    threads_asked().unwrap_or_else(|| (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 2).clamp(8, 32))
+}
+
+/// CHOPPY_SIZEUP_THREADS (tests)
+fn threads_asked() -> Option<usize> {
+    std::env::var("CHOPPY_SIZEUP_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)
 }

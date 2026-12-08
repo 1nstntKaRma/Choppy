@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{GetLastError, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -245,12 +246,21 @@ unsafe fn read_open_clipboard() -> Clip {
     }
 }
 
-/// Clipboard.Clear: empties the clipboard (WPF tries 10 times, 100 ms apart, while another program holds it).
-pub fn clipboard_clear() -> bool {
+/// The clipboard's sequence number: it changes each time something is put on the clipboard.
+pub fn clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Clipboard.Clear, only while the clipboard still holds what it held at `seq` (WPF tries 10 times, 100 ms apart,
+/// while another program holds it). Waits: not on the UI thread.
+pub fn clipboard_clear_if(seq: u32) -> bool {
     for i in 0..10 {
         unsafe {
+            if GetClipboardSequenceNumber() != seq {
+                return false;
+            }
             if OpenClipboard(None).is_ok() {
-                let ok = EmptyClipboard().is_ok();
+                let ok = GetClipboardSequenceNumber() == seq && EmptyClipboard().is_ok();
                 let _ = CloseClipboard();
                 return ok;
             }

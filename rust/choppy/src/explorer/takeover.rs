@@ -96,33 +96,37 @@ pub fn ultracopier_installed() -> bool {
     a != sys::INVALID_FILE_ATTRIBUTES && (a & sys::FILE_ATTRIBUTE_DIRECTORY) == 0
 }
 
-/// Turns the takeover on/off. None when it worked, else what went wrong.
+/// Turns the takeover on/off. None when it worked, else what went wrong. Turning it on can take seconds (Ultracopier
+/// is asked to quit and waited for): the windows and the tray use app::switch_takeover, which does this on a thread.
 pub fn set(on: bool) -> Option<String> {
-    if registry_off() {
-        // tests never touch the real Explorer, startup or Ultracopier
-        {
-            let mut s = Settings::current();
-            s.explorer_takeover = on;
-            s.save();
-        }
+    let err = switch(on);
+    if err.is_none() {
         crate::app::apply_takeover();
-        return None;
     }
-    let run = key(RUN_KEY);
-    let r = (|| -> Result<(), String> {
-        if on {
-            stop_ultracopier();
-            set_values(&run, &[("Choppy", format!("\"{}\" --tray", exe_path()))])?;
-        } else {
-            if sys::reg_value_exists(&run, "Choppy") {
-                sys::reg_write_values(&run, &[], &["Choppy"]).map_err(|e| reg_error(&run, e))?;
+    err
+}
+
+/// `set` without this Choppy following it (its tray, its Ctrl+V hook): the registry, Ultracopier, the settings, the
+/// right-click menu. Any thread.
+pub fn switch(on: bool) -> Option<String> {
+    // tests never touch the real Explorer, startup or Ultracopier
+    if !registry_off() {
+        let run = key(RUN_KEY);
+        let r = (|| -> Result<(), String> {
+            if on {
+                stop_ultracopier();
+                set_values(&run, &[("Choppy", format!("\"{}\" --tray", exe_path()))])?;
+            } else {
+                if sys::reg_value_exists(&run, "Choppy") {
+                    sys::reg_write_values(&run, &[], &["Choppy"]).map_err(|e| reg_error(&run, e))?;
+                }
+                restore_ultracopier();
             }
-            restore_ultracopier();
+            Ok(())
+        })();
+        if let Err(e) = r {
+            return Some(e);
         }
-        Ok(())
-    })();
-    if let Err(e) = r {
-        return Some(e);
     }
     {
         let mut s = Settings::current();
@@ -131,7 +135,6 @@ pub fn set(on: bool) -> Option<String> {
     }
     // the right-click menu follows: "Paste with Choppy" only while Choppy is not the default
     ensure_menu();
-    crate::app::apply_takeover();
     None
 }
 
