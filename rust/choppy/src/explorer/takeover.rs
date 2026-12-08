@@ -1,6 +1,6 @@
 //! Windows integration, per user (HKCU) - no admin rights, nothing machine-wide (Takeover).
-//!  - Right-click "SizeUp Folder" / "SizeUp Drive" (folders, a folder's background, drives): always there while Choppy
-//!    is installed (the installed copy registers them; uninstall removes them).
+//!  - Right-click "SizeUp Folder" / "SizeUp Drive" / "SizeUp My Computer" (folders, a folder's background, drives,
+//!    This PC): always there while Choppy is installed (the installed copy registers them; uninstall removes them).
 //!  - Right-click "Paste with Choppy": only inside a folder (its background), and only while Choppy is NOT the default
 //!    file manager - as the default, every paste is Choppy's already. Both sit at the top of the menu, side by side.
 //!  - "Default file manager" (set): ON = Ctrl+V of files in Explorer goes to Choppy (tray copy with the keyboard hook,
@@ -20,6 +20,8 @@ const VERB_NAME: &str = "ChoppyPaste";
 const SIZEUP_VERB: &str = "ChoppySizeUp";
 const VERB_PARENTS: [&str; 3] =
     [r"Software\Classes\Directory\Background\shell", r"Software\Classes\Directory\shell", r"Software\Classes\Drive\shell"];
+/// This PC (the desktop's icon, Explorer's navigation pane): right-click "SizeUp My Computer"
+const THIS_PC_SHELL: &str = r"Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell";
 
 /// Test switch (on the rust branch, in both programs, for comparing what they write): with test mode (CHOPPY_DATA),
 /// CHOPPY_REGTEST=<scratch key> runs the registry steps as an installed Choppy does, but every key lands under
@@ -196,6 +198,10 @@ fn write_verbs(takeover: bool) -> Result<(), String> {
         set_values(&k, &[("MUIVerb", name.into()), ("Icon", format!("\"{exe}\",0")), ("Position", "Top".into())])?;
         set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" --sizeup \"{arg}\""))])?;
     }
+    // This PC: every drive My Computer takes in
+    let k = key(&format!(r"{THIS_PC_SHELL}\{SIZEUP_VERB}"));
+    set_values(&k, &[("MUIVerb", "SizeUp My Computer".into()), ("Icon", format!("\"{exe}\",0")), ("Position", "Top".into())])?;
+    set_values(&format!(r"{k}\command"), &[("", format!("\"{exe}\" --sizeup --computer"))])?;
     Ok(())
 }
 
@@ -204,6 +210,7 @@ fn remove_verbs() {
         let _ = sys::reg_delete_tree(&key(&format!(r"{parent}\{VERB_NAME}")));
         let _ = sys::reg_delete_tree(&key(&format!(r"{parent}\{SIZEUP_VERB}")));
     }
+    let _ = sys::reg_delete_tree(&key(&format!(r"{THIS_PC_SHELL}\{SIZEUP_VERB}")));
 }
 
 fn stop_ultracopier() {

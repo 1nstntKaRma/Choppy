@@ -404,10 +404,15 @@ pub fn handle_args(args: &[WString]) {
             }
         }
         "paste" => paste_into(args.get(1), "Right-click"),
-        // Explorer's "Size up with Choppy" (a folder, a drive, the folder a window shows), or the start page
+        // Explorer's "SizeUp Folder / Drive" (a folder, a drive, the folder a window shows), "SizeUp My Computer"
+        // (--computer: This PC's right-click), or the start page
         "--sizeup" => {
-            let roots: Vec<WString> = args[1..].iter().filter(|a| !a.is_white_space()).map(sizeup_root).collect();
-            show_sizeup((!roots.is_empty()).then_some(roots));
+            if args.get(1).is_some_and(|a| a.eq_ignore_case_str("--computer")) {
+                show_sizeup_computer();
+            } else {
+                let roots: Vec<WString> = args[1..].iter().filter(|a| !a.is_white_space()).map(sizeup_root).collect();
+                show_sizeup((!roots.is_empty()).then_some(roots));
+            }
         }
         "--resume" => offer_resume(),
         "--takeover" => {
@@ -482,7 +487,7 @@ fn new_spec(op: OpKind, sources: &[WString], dest: &WString, origin: &str) -> Op
 }
 
 /// Pastes the files on the clipboard into a folder (right-click "Paste with Choppy").
-fn paste_into(dest: Option<&WString>, origin: &str) {
+pub fn paste_into(dest: Option<&WString>, origin: &str) {
     let dest = dest.filter(|d| !d.is_empty());
     let files = if dest.is_some() { clipboard_files::read() } else { None };
     let (Some(dest), Some(f)) = (dest, files) else {
@@ -727,11 +732,22 @@ pub fn bench_closed() {
 
 /// The Size up window: scanning `roots`, or its start page (None). One window: a new scan replaces the last one.
 pub fn show_sizeup(roots: Option<Vec<WString>>) {
+    open_sizeup(roots, false);
+}
+
+/// Explorer's "SizeUp My Computer" (This PC's right-click): every drive My Computer takes in, scanned.
+pub fn show_sizeup_computer() {
+    open_sizeup(None, true);
+}
+
+fn open_sizeup(roots: Option<Vec<WString>>, computer: bool) {
     if let Some(w) = with(|a| a.sizeup.clone()).flatten() {
         if let Ok(mut m) = w.try_borrow_mut() {
             let Window { host, c } = &mut *m;
             if let Some(r) = roots.filter(|r| !r.is_empty()) {
                 c.start(host, r);
+            } else if computer {
+                c.scan_computer(host);
             }
             if host.win.is_minimized() {
                 host.win.restore();
@@ -741,7 +757,7 @@ pub fn show_sizeup(roots: Option<Vec<WString>>) {
         }
         return;
     }
-    if let Some(w) = sizeup_window::create(roots) {
+    if let Some(w) = sizeup_window::create(roots, computer) {
         with(|a| a.sizeup = Some(w));
     }
 }

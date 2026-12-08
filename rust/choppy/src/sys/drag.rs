@@ -24,17 +24,20 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IShellFolder, SHBindToParent, SHParseDisplayName};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, MSG, MSLLHOOKSTRUCT, MsgWaitForMultipleObjects, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint, LWA_ALPHA,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GA_ROOT, GUITHREADINFO, GetAncestor,
+    GetGUIThreadInfo, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, GetSystemMetrics,
+    GetWindowRect, GetWindowThreadProcessId, HHOOK, HMENU, HWND_TOPMOST, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT,
+    LoadMenuW, MF_BYPOSITION, MSG, MSLLHOOKSTRUCT, MenuItemFromPoint, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WindowFromPoint, LWA_ALPHA,
 };
 use windows::core::{Interface, PCWSTR, Ref, implement, w};
 
@@ -167,6 +170,172 @@ pub fn send_mouse(x: i32, y: i32, up: bool, extra: usize) -> bool {
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: nx, dy: ny, mouseData: 0, dwFlags: MOUSE_EVENT_FLAGS(flags.0), time: 0, dwExtraInfo: extra } },
     };
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) == 1 }
+}
+
+/// The right button let go where the mouse is, marked with `extra`. True = Windows took it.
+pub fn send_right_up(extra: usize) -> bool {
+    let i = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_RIGHTUP, time: 0, dwExtraInfo: extra } },
+    };
+    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) == 1 }
+}
+
+/// Closes another program's pop-up menu as Esc does (posted to the menu's window: no key typed on the desktop), so
+/// its program does nothing. True = posted.
+pub fn close_menu(menu_window: isize) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const VK_ESCAPE: usize = 0x1B;
+    let h = HWND(menu_window as *mut _);
+    unsafe {
+        PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_ESCAPE), LPARAM(0x0001_0001)).is_ok()
+            && PostMessageW(Some(h), WM_KEYUP, WPARAM(VK_ESCAPE), LPARAM(0xC001_0001u32 as isize)).is_ok()
+    }
+}
+
+// ---------- the low-level keyboard hook (while Explorer's drop menu is up) ----------
+
+/// What the hook does with a key (vk, message, dwExtraInfo): true = Choppy takes it.
+pub type KeyFn = fn(u32, u32, usize) -> bool;
+static KEY_FN: OnceLock<KeyFn> = OnceLock::new();
+
+extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0
+        && let Some(f) = KEY_FN.get()
+    {
+        let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+        let (vk, extra) = (k.vkCode, k.dwExtraInfo);
+        if std::panic::catch_unwind(|| f(vk, w.0 as u32, extra)).unwrap_or(false) {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+/// SetWindowsHookEx(WH_KEYBOARD_LL) for this thread's message loop (apart from the Ctrl+V hook's). Err = the Win32
+/// error.
+pub fn key_hook_set(f: KeyFn) -> Result<isize, u32> {
+    let _ = KEY_FN.set(f);
+    unsafe {
+        let module = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).ok();
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0) {
+            Ok(h) => Ok(h.0 as isize),
+            Err(_) => Err(GetLastError().0),
+        }
+    }
+}
+
+pub fn key_hook_remove(h: isize) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(HHOOK(h as *mut _)).is_ok() }
+}
+
+// ---------- pop-up menus (Explorer's menu after a drop with the right button) ----------
+
+/// What the menu WinEvent hook says: (started: a pop-up menu opened / closed; its window).
+pub type MenuFn = fn(bool, isize);
+static MENU_FN: OnceLock<MenuFn> = OnceLock::new();
+
+const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
+const EVENT_SYSTEM_MENUPOPUPEND: u32 = 0x0007;
+
+unsafe extern "system" fn menu_proc(_h: HWINEVENTHOOK, event: u32, hwnd: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
+    if let Some(f) = MENU_FN.get() {
+        let started = event == EVENT_SYSTEM_MENUPOPUPSTART;
+        let _ = std::panic::catch_unwind(|| f(started, hwnd.0 as isize));
+    }
+}
+
+/// SetWinEventHook(pop-up menu opened / closed), out of context, other programs only. 0 = failed.
+pub fn menu_events_set(f: MenuFn) -> isize {
+    let _ = MENU_FN.set(f);
+    unsafe {
+        SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND, None, Some(menu_proc), 0, 0, WINEVENT_SKIPOWNPROCESS).0
+            as isize
+    }
+}
+
+/// The menu a pop-up menu window shows (MN_GETHMENU; any program's, asked for 300 ms at most). None = no answer.
+pub fn menu_of(menu_window: isize) -> Option<isize> {
+    const MN_GETHMENU: u32 = 0x01E1;
+    let mut r: usize = 0;
+    unsafe {
+        let ok = SendMessageTimeoutW(HWND(menu_window as *mut _), MN_GETHMENU, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r));
+        (ok.0 != 0 && r != 0).then_some(r as isize)
+    }
+}
+
+/// A menu's items, top to bottom: (id, text with its & marks); a separator's text is empty.
+pub fn menu_items(menu: isize) -> Vec<(u32, String)> {
+    let m = HMENU(menu as *mut _);
+    let mut out = Vec::new();
+    unsafe {
+        let n = GetMenuItemCount(Some(m)).clamp(0, 200);
+        for i in 0..n {
+            let mut buf = [0u16; 160];
+            let got = GetMenuStringW(m, i as u32, Some(&mut buf), MF_BYPOSITION).clamp(0, 159) as usize;
+            out.push((GetMenuItemID(m, i), String::from_utf16_lossy(&buf[..got])));
+        }
+    }
+    out
+}
+
+/// The item of a shown menu under the screen point (its place, top = 0); None = none.
+pub fn menu_item_at(menu_window: isize, menu: isize, x: i32, y: i32) -> Option<u32> {
+    let i = unsafe { MenuItemFromPoint(Some(HWND(menu_window as *mut _)), HMENU(menu as *mut _), POINT { x, y }) };
+    (i >= 0).then_some(i as u32)
+}
+
+/// The item at this place is highlighted (the keys or the mouse are on it).
+pub fn menu_item_lit(menu: isize, pos: u32) -> bool {
+    const MF_HILITE: u32 = 0x80;
+    let s = unsafe { GetMenuState(HMENU(menu as *mut _), pos, MF_BYPOSITION) };
+    s != u32::MAX && s & MF_HILITE != 0
+}
+
+/// Windows' own words for "Copy here" and "Move here" in its menu after a drop with the right button (shell32's
+/// menu, in the language Windows shows), & marks kept.
+pub fn shell_drop_words() -> (String, String) {
+    const DROP_MENU: usize = 200;
+    const COPY: u32 = 1;
+    const MOVE: u32 = 2;
+    let mut words = ("&Copy here".to_string(), "&Move here".to_string());
+    unsafe {
+        let Ok(shell) = GetModuleHandleW(w!("shell32.dll")) else { return words };
+        let Ok(m) = LoadMenuW(Some(HINSTANCE(shell.0)), PCWSTR(DROP_MENU as *const u16)) else { return words };
+        let sub = GetSubMenu(m, 0);
+        if !sub.0.is_null() {
+            for (id, t) in menu_items(sub.0 as isize) {
+                if t.is_empty() {
+                    continue;
+                }
+                if id == COPY {
+                    words.0 = t;
+                } else if id == MOVE {
+                    words.1 = t;
+                }
+            }
+        }
+        let _ = DestroyMenu(m);
+    }
+    words
+}
+
+/// The thread a window belongs to.
+pub fn window_thread(h: isize) -> u32 {
+    unsafe { GetWindowThreadProcessId(HWND(h as *mut _), None) }
+}
+
+/// The window is there and shown.
+pub fn window_shown(h: isize) -> bool {
+    unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() && IsWindowVisible(HWND(h as *mut _)).as_bool() }
+}
+
+/// A window's place on the screen: left, top, right, bottom.
+pub fn window_rect(h: isize) -> Option<(i32, i32, i32, i32)> {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    unsafe { GetWindowRect(HWND(h as *mut _), &mut r).ok()? };
+    Some((r.left, r.top, r.right, r.bottom))
 }
 
 // ---------- the drop target ----------

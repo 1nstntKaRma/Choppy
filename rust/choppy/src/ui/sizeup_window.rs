@@ -46,7 +46,6 @@ const KINDS_TAB: u32 = 12;
 const BIG_TAB: u32 = 13;
 const SIDE_BAR: u32 = 14;
 const WHOLE: u32 = 15;
-const PICK: u32 = 16;
 const STOP_DELETE: u32 = 17;
 const HELD: u32 = 18;
 const ADMIN_READ: u32 = 19;
@@ -88,6 +87,8 @@ const M_DELETE: u32 = 6;
 const M_PURGE: u32 = 7;
 const M_FORCE: u32 = 8;
 const M_RESCAN_HERE: u32 = 9;
+const M_COPY_FILES: u32 = 10;
+const M_PASTE: u32 = 11;
 
 const T_TICK: usize = T_USER + 1;
 const T_DRIVES: usize = T_USER + 2;
@@ -120,8 +121,8 @@ const PLACES_MIN: f64 = 190.0;
 const PLACES_MAX: f64 = 480.0;
 const PLACE_RH: f64 = 30.0;
 const PLACE_INDENT: f64 = 14.0;
-/// "Kinds of files / Biggest files", stacked in the rings' bottom left corner (not a row of their own)
-const TABS_W: f64 = 128.0;
+/// "File Type / File Size", stacked in the rings' bottom left corner (not a row of their own)
+const TABS_W: f64 = 110.0;
 const TAB_H: f64 = 29.0;
 const TABS_H: f64 = 2.0 * TAB_H + 10.0;
 const TABS_M: f64 = 10.0;
@@ -399,6 +400,8 @@ pub struct SizeupContent {
     started: Option<Instant>,
     /// the inner ring's folders and their colors
     ring_colors: HashMap<u32, u32>,
+    /// My Computer is scanned once the drives are known (Explorer's "SizeUp My Computer")
+    pending_computer: bool,
 }
 
 /// One item moved to the Recycle Bin: where it is there, and what the tree took out for it.
@@ -510,6 +513,7 @@ impl SizeupContent {
             place_arrow: false,
             started: None,
             ring_colors: HashMap::new(),
+            pending_computer: false,
             icon: None,
             is_max: false,
             scan: None,
@@ -591,6 +595,26 @@ impl SizeupContent {
         h.invalidate();
     }
 
+    /// My Computer scanned (Explorer's "SizeUp My Computer"): at once when the drives are known, else as soon as
+    /// they are.
+    pub fn scan_computer(&mut self, h: &mut Host) {
+        if self.drives.is_some() {
+            self.start_computer(h);
+        } else {
+            self.pending_computer = true;
+            self.look_at_drives(h);
+        }
+    }
+
+    /// Scans every drive My Computer takes in (the start page's setting says whether the network and cloud drives
+    /// count).
+    fn start_computer(&mut self, h: &mut Host) {
+        let roots: Vec<WString> = self.computer_drives().iter().map(|d| d.root.clone()).collect();
+        if !roots.is_empty() {
+            self.start(h, roots);
+        }
+    }
+
     fn rescan(&mut self, h: &mut Host) {
         if self.deleting.is_some() {
             return;
@@ -646,6 +670,9 @@ impl SizeupContent {
                     c.drives = Some(found.0);
                     c.known = found.1;
                     c.make_places(h);
+                    if std::mem::take(&mut c.pending_computer) {
+                        c.start_computer(h);
+                    }
                     h.invalidate();
                 })
             }));
@@ -785,12 +812,12 @@ impl SizeupContent {
     /// A place clicked: it is scanned (My Computer: every drive inside it).
     fn scan_place(&mut self, h: &mut Host, i: usize) {
         let Some(p) = self.places.get(i) else { return };
-        let roots: Vec<WString> = match p.kind {
-            PlaceKind::Pc => self.computer_drives().iter().map(|d| d.root.clone()).collect(),
-            _ => vec![p.path.clone()],
-        };
-        if !roots.is_empty() {
-            self.start(h, roots);
+        match p.kind {
+            PlaceKind::Pc => self.start_computer(h),
+            _ => {
+                let r = p.path.clone();
+                self.start(h, vec![r]);
+            }
         }
     }
 
@@ -1142,8 +1169,8 @@ impl SizeupContent {
         let total: u64 = mine.iter().map(|d| d.total).sum();
         let used: u64 = mine.iter().map(|d| d.total.saturating_sub(d.free)).sum();
         let tip = if self.all_drives { "Scans every drive: this PC's disks, the network drives and the cloud drives" } else { "Scans every drive inside this PC" };
-        // two cards wide, the settings on the page's right side (their right edge in line with Choose folder's); in a
-        // window too narrow for both in a row, the card as wide as there is room and the settings under it, on the right
+        // two cards wide, the settings on the page's right side; in a window too narrow for both in a row, the card as
+        // wide as there is room and the settings under it, on the right
         let avail = if self.win_size.0 > 0.0 { self.win_size.0 - 2.0 - SPLIT - self.places_width() - 32.0 - 22.0 } else { 3.0 * (CARD_W + 14.0) };
         let beside = avail - (SETTINGS_W + 8.0) - 14.0 - 2.0;
         let top = if beside >= CARD_W {
@@ -1156,8 +1183,8 @@ impl SizeupContent {
             let computer = drive_card(ui, WHOLE, "\u{E977}", "My Computer".into(), letters.join("  "), used, total, free_pct, wide).tip(tip);
             vstack().child(computer.left()).child(self.page_settings(ui).right())
         };
-        // My Computer first, above its drives; room below for the Choose a folder button in the corner
-        let mut page = vstack().m(32.0, 10.0, 22.0, 120.0).child(top);
+        // My Computer first, above its drives (a folder anywhere: the places pane on the left)
+        let mut page = vstack().m(32.0, 10.0, 22.0, 22.0).child(top);
         if self.drives.is_none() {
             page.push(text("DRIVES", T_CAP, LABEL).m(0.0, 10.0, 0.0, 10.0));
             page.push(text("Looking at the drives...", sf(14.0, NORMAL), FAINT).m(0.0, 0.0, 0.0, 14.0));
@@ -1168,37 +1195,13 @@ impl SizeupContent {
                 page.push(cards);
             }
         }
-        // Choose a folder: a square with a magnifying glass in the page's bottom right corner, apart from the drives
-        let pick_hot = ui.is_hot(PICK);
-        let pick_down = ui.is_pressed(PICK);
-        let pick = vstack()
-            .right()
-            .bottom()
-            .m(0.0, 0.0, 30.0, 22.0)
-            .child(
-                border(
-                    Some(Fill::Solid(if pick_down { 0xFF0B62C6 } else if pick_hot { ACCENT_HOVER } else { ACCENT })),
-                    Some(if pick_hot { 0xFF5CB8FF } else { 0xFF2A86EE }),
-                    1.0,
-                    16.0,
-                    Th::default(),
-                )
-                .size(68.0, 68.0)
-                .center()
-                .id(PICK)
-                .hand()
-                .tip("Choose a folder to scan - any folder, on any drive or the network")
-                .child(text("\u{E721}", icons(27.0), WHITE).center()),
-            )
-            .child(text("Choose folder", sf(12.5, if pick_hot { SEMI } else { NORMAL }), if pick_hot { TEXT } else { DIM }).center().m(0.0, 8.0, 0.0, 0.0));
         // the heading in the title bar, beside the window's buttons: no row of its own
         let band = grid(&[Len::Star(1.0), Len::Auto], &[])
             .child(text("Select folder / drive to scan", display(21.0, SEMI), TEXT).trimmed().vcenter().m(32.0, 2.0, 12.0, 0.0))
             .child(self.caption_buttons(ui).col(1));
         let right = grid(&[], &[Len::Px(CAPTION), Len::Star(1.0)])
             .child(band)
-            .child(scroll(self.page_top, page).bar(PAGE_BAR, ui.hot == PAGE_BAR || ui.pressed == PAGE_BAR).named("Page").row(1))
-            .child(pick.row(1));
+            .child(scroll(self.page_top, page).bar(PAGE_BAR, ui.hot == PAGE_BAR || ui.pressed == PAGE_BAR).named("Page").row(1));
         grid(&[Len::Px(self.places_width()), Len::Px(SPLIT), Len::Star(1.0)], &[])
             .child(self.places_pane(ui))
             .child(divider(ui, SPLIT_PLACES, true).col(1))
@@ -1214,7 +1217,7 @@ impl SizeupContent {
     /// and what the drives' percent shows. Kept in the settings.
     fn page_settings(&self, ui: &UiState) -> El {
         let label = |icon: El, s: &str| hstack().child(icon.size(16.0, 16.0).vcenter().m(0.0, 0.0, 10.0, 0.0)).child(text(s, sf(13.0, NORMAL), TEXT2).vcenter());
-        let all = toggle(ui, ALL_DRIVES, self.all_drives, Some(label(text("\u{E753}", icons(14.0), FAINT).center(), "Network & cloud drives in My Computer"))).tip(
+        let all = toggle(ui, ALL_DRIVES, self.all_drives, Some(label(text("\u{E753}", icons(14.0), FAINT).center(), "Network & Cloud @ My Computer"))).tip(
             "On: My Computer counts the network and cloud drives too (when they answer), in its total and its scan. Off: only the drives inside this PC.",
         );
         let pct = grid(&[Len::Star(1.0), Len::Auto], &[])
@@ -1427,7 +1430,8 @@ impl SizeupContent {
             let what = if s.canceled() { format!("Stopped after {took}") } else { format!("Scanned in {took}") };
             if let Some(n) = &self.note {
                 status.push(text(G_CHECK, icons(12.0), GOOD).vcenter().m(0.0, 1.0, 6.0, 0.0));
-                status.push(text(n.clone(), sf(13.5, NORMAL), TEXT2).vcenter().m(0.0, 0.0, 16.0, 0.0));
+                // capped: a long note never runs over the size and its Size / On disk switch
+                status.push(text(n.clone(), sf(13.5, NORMAL), TEXT2).max_w(340.0).trimmed().vcenter().m(0.0, 0.0, 16.0, 0.0).tip(n.clone()));
                 if self.undo_offer
                     && let Some(what) = self.undo_what()
                 {
@@ -1755,8 +1759,8 @@ impl SizeupContent {
             .m(TABS_M, 0.0, 0.0, TABS_M)
             .child(
                 vstack()
-                    .child(Self::vtab(ui, KINDS_TAB, !self.tab_big, "Kinds of files", "What kinds of files fill this folder"))
-                    .child(Self::vtab(ui, BIG_TAB, self.tab_big, "Biggest files", "The biggest files anywhere in this folder").m(0.0, 2.0, 0.0, 0.0)),
+                    .child(Self::vtab(ui, KINDS_TAB, !self.tab_big, "File Type", "What types of files fill this folder"))
+                    .child(Self::vtab(ui, BIG_TAB, self.tab_big, "File Size", "The biggest files anywhere in this folder").m(0.0, 2.0, 0.0, 0.0)),
             );
         let ring_area = panel().id(RINGS).named("Rings").child(rings).child(tabs);
         let list = self.side_list(ui, t, center);
@@ -1942,11 +1946,17 @@ impl SizeupContent {
         let file = matches!(it, Item::File(_));
         let can_delete = has_path && self.can_delete(it);
         let dir_here = has_path && !file && self.deleting.is_none() && self.scan.as_ref().is_some_and(|s| s.done());
+        // a paste goes into a folder (a file's: its folder), once files are on the clipboard
+        let can_paste = has_path && !file && crate::sys::clipboard_has_files();
+        let can_copy = has_path && self.item_path(it).and_then(|p| crate::engine::paths::parent(&p)).is_some();
         let items = vec![
             MenuItem::new(M_OPEN, if file { "\u{E8E5}" } else { "\u{E8A7}" }, if file { "Open" } else { "Open in Explorer" }, "Enter").enabled(has_path),
             MenuItem::new(M_SHOW, "\u{ED25}", "Show in Explorer", "").enabled(has_path),
             MenuItem::new(M_PROPS, "\u{E946}", "Properties", "").enabled(has_path),
-            MenuItem::new(M_COPY, "\u{E8C8}", "Copy path", "Ctrl+C").enabled(has_path),
+            MenuItem::sep(),
+            MenuItem::new(M_COPY_FILES, "\u{E8C8}", "Copy", "Ctrl+C").enabled(can_copy),
+            MenuItem::new(M_PASTE, "\u{E77F}", "Paste with Choppy", "Ctrl+V").enabled(can_paste),
+            MenuItem::new(M_COPY, "\u{E71B}", "Copy path", "Ctrl+Shift+C").enabled(has_path),
             MenuItem::sep(),
             MenuItem::new(M_DELETE, "\u{E74D}", "Delete", "Del").enabled(can_delete),
             MenuItem::new(M_PURGE, "\u{E711}", "Delete permanently...", "Shift+Del").enabled(can_delete),
@@ -1968,7 +1978,9 @@ impl SizeupContent {
             MenuItem::new(M_OPEN, "\u{E8E5}", format!("Open all {n}"), "Enter").enabled(all_paths && n <= OPEN_MAX),
             MenuItem::new(M_SHOW, "\u{ED25}", "Show in Explorer", "").enabled(all_paths),
             MenuItem::new(M_PROPS, "\u{E946}", "Properties", "").enabled(all_paths),
-            MenuItem::new(M_COPY, "\u{E8C8}", "Copy paths", "Ctrl+C").enabled(all_paths),
+            MenuItem::sep(),
+            MenuItem::new(M_COPY_FILES, "\u{E8C8}", format!("Copy {n} items"), "Ctrl+C").enabled(all_paths),
+            MenuItem::new(M_COPY, "\u{E71B}", "Copy paths", "Ctrl+Shift+C").enabled(all_paths),
             MenuItem::sep(),
             MenuItem::new(M_DELETE, "\u{E74D}", format!("Delete {n} items"), "Del").enabled(can_delete),
             MenuItem::new(M_PURGE, "\u{E711}", "Delete permanently...", "Shift+Del").enabled(can_delete),
@@ -1996,6 +2008,82 @@ impl SizeupContent {
         }
     }
 
+    /// The files and folders these items are, on the clipboard as Explorer's Copy puts them: a folder's own-files
+    /// row gives each of its files; an item inside a folder also picked goes with it; My Computer and whole drives
+    /// can't be copied.
+    fn copy_files(&mut self, items: &[Item]) {
+        let files = self
+            .with_tree(|t| {
+                let dirs: HashSet<u32> = items.iter().filter_map(|it| if let Item::Dir(d) = it { Some(*d) } else { None }).collect();
+                let mut out: Vec<WString> = Vec::new();
+                let mut seen = HashSet::new();
+                for &it in items {
+                    if !view::alive(t, it) || !seen.insert(it) {
+                        continue;
+                    }
+                    let p = view::parent_of(t, it);
+                    if p != tree::NONE && t.ancestors(p).any(|a| dirs.contains(&a)) {
+                        continue;
+                    }
+                    match it {
+                        Item::Files(d) => {
+                            if dirs.contains(&d) {
+                                continue; // the folder itself is copied
+                            }
+                            let (s, n) = t.dirs[d as usize].files;
+                            out.extend((s..s + n).map(|i| t.file_path(&t.files[i as usize])));
+                        }
+                        Item::Dir(d) if t.dirs[d as usize].flags & tree::VIRTUAL != 0 => {}
+                        Item::Dir(d) => out.push(t.path(d)),
+                        Item::File(f) => out.push(t.file_path(&t.files[f as usize])),
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        let files: Vec<WString> = files.into_iter().filter(|p| crate::engine::paths::parent(p).is_some()).collect();
+        if files.is_empty() {
+            return;
+        }
+        self.note = Some(if win::set_clipboard_files(&files) {
+            match files.len() {
+                1 => "Copied - Ctrl+V on a folder pastes it".to_string(),
+                n => format!("{} items copied - Ctrl+V on a folder pastes them", format::count(n as i64)),
+            }
+        } else {
+            "Couldn't copy - another program has the clipboard open".to_string()
+        });
+        self.undo_offer = false;
+    }
+
+    /// The folder a paste goes into: the folder picked, or the folder of the file picked.
+    fn paste_folder(&self) -> Option<WString> {
+        let it = self.sel?;
+        self.with_tree(|t| {
+            if !view::alive(t, it) {
+                return None;
+            }
+            let d = match it {
+                Item::Dir(d) | Item::Files(d) => d,
+                Item::File(f) => t.files[f as usize].dir,
+            };
+            (t.dirs[d as usize].flags & tree::VIRTUAL == 0).then(|| t.path(d))
+        })
+        .flatten()
+    }
+
+    /// Ctrl+V: the files on the clipboard (copied here or in Explorer, or cut there) go into the folder picked, by
+    /// Choppy as any paste.
+    fn paste_here(&mut self) {
+        let Some(dest) = self.paste_folder() else { return };
+        if !crate::sys::clipboard_has_files() {
+            self.note = Some("Nothing to paste - copy some files first".into());
+            self.undo_offer = false;
+            return;
+        }
+        crate::app::paste_into(Some(&dest), "Chopping Trees");
+    }
+
     fn menu_pick(&mut self, h: &mut Host, items: Vec<Item>, id: u32) {
         let Some(&it) = items.first() else { return };
         match id {
@@ -2017,6 +2105,11 @@ impl SizeupContent {
                 }
             }
             M_COPY => self.copy_paths(&items),
+            M_COPY_FILES => self.copy_files(&items),
+            M_PASTE => {
+                self.sel = Some(it);
+                self.paste_here();
+            }
             M_RESCAN => self.rescan(h),
             M_DELETE => self.ask_delete(h, items, Way::Recycle),
             M_PURGE => self.ask_delete(h, items, Way::Permanent),
@@ -2943,7 +3036,6 @@ impl SizeupContent {
                     "held" => HELD,
                     "admin" => ADMIN_READ,
                     "undo" => UNDO,
-                    "pick" => PICK,
                     "max" => MAX,
                     "alldrives" => ALL_DRIVES,
                     "pctused" => PCT_USED,
@@ -3045,9 +3137,10 @@ impl SizeupContent {
     }
 }
 
-/// How full a drive is, as a color: green while it has room, then yellow, orange and red as it fills up.
+/// How full a drive is, as a color: a clear, vivid green while it has room (good), then yellow, orange and red as it
+/// fills up.
 fn fill_color(f: f64) -> u32 {
-    const STOPS: [(f64, u32); 6] = [(0.0, 0xFF2FB89A), (0.55, 0xFF58C46C), (0.72, 0xFFD6C44A), (0.85, 0xFFEC9A46), (0.93, 0xFFEE6258), (1.0, 0xFFEE6258)];
+    const STOPS: [(f64, u32); 6] = [(0.0, 0xFF18C95C), (0.55, 0xFF2FDB66), (0.72, 0xFFE2C93C), (0.85, 0xFFF29A3A), (0.93, 0xFFF25A50), (1.0, 0xFFF25A50)];
     let f = f.clamp(0.0, 1.0);
     let k = STOPS.iter().position(|s| s.0 >= f).unwrap_or(STOPS.len() - 1).max(1);
     let ((f0, c0), (f1, c1)) = (STOPS[k - 1], STOPS[k]);
@@ -3550,12 +3643,7 @@ impl Content for SizeupContent {
                 self.ver += 1;
                 self.reveal = true;
             }
-            WHOLE => {
-                let roots: Vec<WString> = self.computer_drives().iter().map(|d| d.root.clone()).collect();
-                if !roots.is_empty() {
-                    self.start(h, roots);
-                }
-            }
+            WHOLE => self.start_computer(h),
             ALL_DRIVES => {
                 self.all_drives = !self.all_drives;
                 let mut s = Settings::current();
@@ -3568,11 +3656,6 @@ impl Content for SizeupContent {
                 if s.trees_free_pct != self.free_pct {
                     s.trees_free_pct = self.free_pct;
                     s.save();
-                }
-            }
-            PICK => {
-                if let Some(p) = crate::sys::pick_folder(h.win.raw(), "Choose a folder to look into") {
-                    self.start(h, vec![p]);
                 }
             }
             _ if (DRIVE..DRIVE + 26).contains(&id) => {
@@ -3783,6 +3866,7 @@ impl Content for SizeupContent {
         const VK_APPS: u16 = 0x5D;
         const VK_F5: u16 = 0x74;
         const VK_C: u16 = 0x43;
+        const VK_V: u16 = 0x56;
         const VK_Z: u16 = 0x5A;
         const VK_A: u16 = 0x41;
         const VK_SPACE: u16 = 0x20;
@@ -3863,10 +3947,17 @@ impl Content for SizeupContent {
                     self.ask_delete(h, items, way);
                 }
             }
-            VK_C if ctrl => {
+            // Ctrl+C: the files themselves, as Explorer's Copy (a paste anywhere copies them); Ctrl+Shift+C: the paths
+            VK_C if ctrl && shift => {
                 let items = self.acted_on();
                 self.copy_paths(&items);
             }
+            VK_C if ctrl => {
+                let items = self.acted_on();
+                self.copy_files(&items);
+            }
+            // Ctrl+V: the files copied (here or in Explorer) go into the folder picked, copied by Choppy
+            VK_V if ctrl => self.paste_here(),
             VK_Z if ctrl => self.undo(h),
             _ => return false,
         }
@@ -3976,8 +4067,9 @@ impl Content for SizeupContent {
     }
 }
 
-/// Makes the Size up window (on the start page, or scanning `roots`) and shows it.
-pub fn create(roots: Option<Vec<WString>>) -> Option<Rc<RefCell<SizeupWindow>>> {
+/// Makes the Size up window (on the start page, scanning `roots`, or scanning My Computer once its drives are known)
+/// and shows it.
+pub fn create(roots: Option<Vec<WString>>, computer: bool) -> Option<Rc<RefCell<SizeupWindow>>> {
     let g = crate::app::gfx();
     // the administrator Choppy a drive's reading uses gets going while the window opens
     crate::sizeup::table::warm_up();
@@ -4024,7 +4116,10 @@ pub fn create(roots: Option<Vec<WString>>) -> Option<Rc<RefCell<SizeupWindow>>> 
         c.win_size = (cw as f64 / host.scale(), ch as f64 / host.scale());
         match roots {
             Some(r) if !r.is_empty() => c.start(host, r),
-            _ => c.look_at_drives(host),
+            _ => {
+                c.pending_computer = computer;
+                c.look_at_drives(host);
+            }
         }
         host.paint(c);
         if saved.max && !park {

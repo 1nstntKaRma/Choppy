@@ -1451,6 +1451,68 @@ pub fn set_clipboard_text(s: &str) {
     }
 }
 
+/// Files on the clipboard the way Explorer's Copy puts them: their list (CF_HDROP) and "Preferred DropEffect" = copy,
+/// so a paste in Explorer (or Choppy's) copies them. Tried for a moment while another program has the clipboard open.
+/// False = it couldn't be set.
+pub fn set_clipboard_files(files: &[crate::wstr::WString]) -> bool {
+    const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
+    // DROPFILES: where the list starts (20), the drop point (0, 0), not in a client area (0), wide paths (1); then
+    // each path ending in a NUL, and one more NUL
+    let head: [u32; 5] = [20, 0, 0, 0, 1];
+    let mut list: Vec<u16> = Vec::new();
+    for f in files {
+        list.extend_from_slice(f.units());
+        list.push(0);
+    }
+    list.push(0);
+    if files.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut open = false;
+        for i in 0..10 {
+            if OpenClipboard(None).is_ok() {
+                open = true;
+                break;
+            }
+            if i < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        if !open {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        // the memory belongs to the clipboard once it took it; else it is freed here
+        let put = |format: u32, bytes: &[u8]| -> bool {
+            let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
+            let p = GlobalLock(g) as *mut u8;
+            if p.is_null() {
+                let _ = GlobalFree(Some(g));
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(g);
+            if SetClipboardData(format, Some(HANDLE(g.0))).is_ok() {
+                true
+            } else {
+                let _ = GlobalFree(Some(g));
+                false
+            }
+        };
+        let mut bytes: Vec<u8> = head.iter().flat_map(|v| v.to_le_bytes()).collect();
+        bytes.extend(list.iter().flat_map(|u| u.to_le_bytes()));
+        let ok = put(CF_HDROP, &bytes);
+        let effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if ok && effect != 0 {
+            put(effect, &DROPEFFECT_COPY.to_le_bytes());
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 /// Process.Start(file, args) with the shell (explorer.exe /select,..., notepad.exe, a web page).
 pub fn shell_open(file: &str, args: Option<&str>) -> bool {
     unsafe {

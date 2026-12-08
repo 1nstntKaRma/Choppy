@@ -289,24 +289,6 @@ pub fn shell_window_counts() -> (Option<i32>, Option<i32>) {
 
 // ---------- Size up's actions ----------
 
-/// The folder picker (IFileOpenDialog with FOS_PICKFOLDERS, modal on `owner`): the folder chosen, None when closed.
-pub fn pick_folder(owner: isize, title: &str) -> Option<WString> {
-    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
-    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog};
-    unsafe {
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let o = d.GetOptions().ok()?;
-        d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-        let _ = d.SetTitle(&HSTRING::from(title));
-        d.Show((owner != 0).then_some(HWND(owner as *mut _))).ok()?;
-        let item = d.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = WString::from_units(p.as_wide().to_vec());
-        CoTaskMemFree(Some(p.0 as *const _));
-        (!s.is_empty()).then_some(s)
-    }
-}
-
 /// Explorer's Properties of a file or folder (modeless: it has its own window).
 pub fn properties(owner: isize, path: &WString) -> bool {
     use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};

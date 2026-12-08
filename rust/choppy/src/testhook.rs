@@ -226,6 +226,11 @@ fn run(line: &str) -> String {
         "sizeup" => {
             // "sizeup open [C:\x|D:\]" (the start page without places), then "sizeup state|rows|click ...|key 28|menu|scan ...|home|close"
             let a = arg.trim();
+            if a == "open computer" {
+                // Explorer's "SizeUp My Computer"
+                crate::app::show_sizeup_computer();
+                return "ok".into();
+            }
             if a == "open" || a.starts_with("open ") {
                 let roots: Vec<crate::wstr::WString> = a[4..].split('|').map(|s| crate::wstr::WString::from(s.trim())).filter(|s| !s.is_empty()).collect();
                 crate::app::show_sizeup((!roots.is_empty()).then_some(roots));

@@ -12,6 +12,10 @@
 //! - Anything else - another program's drag, a zip's insides, the Recycle Bin, a drop where the files already are, a
 //!   shortcut, a place that isn't a folder, an Explorer slow to answer - is let go where it was: Windows does it. A
 //!   watchdog lets go of a drop held longer than 3 s.
+//! - A drag with the right button: the let-go is held the same way and the files are read the same way; then it goes
+//!   back to Windows, so Explorer shows its own menu (with every entry other programs add to it). While that menu is
+//!   up, a click (or Enter, or its letter) on "Copy here" / "Move here" is Choppy's: the menu is closed as Esc closes
+//!   it (Windows does nothing) and Choppy copies or moves the files. Every other entry stays Windows'.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc;
@@ -24,9 +28,18 @@ use crate::sys::drag::{self as d, AtPoint, DropZone};
 use crate::sys::{self, Folder};
 use crate::wstr::WString;
 
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WM_APP_DROP: u32 = 0x8000 + 0x44;
+const VK_RETURN: u32 = 0x0D;
+const VK_CONTROL: u32 = 0x11;
 const VK_MENU: u32 = 0x12;
+/// how long a right drop Choppy can do waits for Explorer's menu
+const MENU_WAIT_MS: u128 = 4000;
 /// marks the mouse Choppy hands back (dwExtraInfo)
 const OWN_MOUSE: usize = 0x4368_5044;
 const DROPEFFECT_COPY: u32 = 1;
@@ -53,6 +66,45 @@ static ZONE_UP: AtomicBool = AtomicBool::new(false);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// What a drop taken runs on the UI thread: (the files, the folder, a move)
 static ON_DROP: Mutex<Option<fn(Vec<WString>, WString, bool)>> = Mutex::new(None);
+/// the held let-go is the right button's
+static HELD_RIGHT: AtomicBool = AtomicBool::new(false);
+
+// ---- a drop with the right button: Explorer's menu
+/// The files and the folder of a right drop Choppy can do, while Explorer's menu is awaited and while it is up.
+struct Armed {
+    files: Vec<WString>,
+    dest: WString,
+    /// the thread of the window dropped on (its menu comes from it)
+    tid: u32,
+    at: Instant,
+}
+/// Explorer's menu after the drop: its window, its menu, where "Copy here" and "Move here" are, and their letters
+/// (virtual keys; 0 = none, or not theirs alone).
+struct Live {
+    win: isize,
+    menu: isize,
+    copy: Option<u32>,
+    mv: Option<u32>,
+    copy_vk: u32,
+    move_vk: u32,
+}
+static ARMED: Mutex<Option<Armed>> = Mutex::new(None);
+/// waiting for Explorer's menu
+static WAITING: AtomicBool = AtomicBool::new(false);
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+/// Explorer's menu is up and its Copy here / Move here are Choppy's
+static IN_MENU: AtomicBool = AtomicBool::new(false);
+/// the menu's choice Choppy took (1 = Copy here, 2 = Move here), for the Drop thread
+static PICKED: AtomicU32 = AtomicU32::new(0);
+/// the button let go (WM_xBUTTONUP) / key let go (its virtual key) of a press Choppy took
+static EAT_UP: AtomicU32 = AtomicU32::new(0);
+static EAT_KEY: AtomicU32 = AtomicU32::new(0);
+/// when that press was taken (µs since EPOCH)
+static EAT_AT: AtomicU64 = AtomicU64::new(0);
+static KEYS: AtomicIsize = AtomicIsize::new(0);
+static MENU_EVENTS: AtomicIsize = AtomicIsize::new(0);
+/// Windows' own words for "Copy here" / "Move here" (its language)
+static WORDS: OnceLock<(String, String)> = OnceLock::new();
 
 /// Drops Choppy took and ones it left to Windows (the tests read them).
 pub static TAKEN: AtomicI32 = AtomicI32::new(0);
@@ -125,15 +177,222 @@ fn watch_thread(ready: mpsc::Sender<()>) {
     if ev == 0 {
         paste_log::write("Drag and drop: Choppy couldn't watch for drags (it tries again in a moment).");
     }
+    WORDS.get_or_init(d::shell_drop_words);
+    MENU_EVENTS.store(d::menu_events_set(on_menu), SeqCst);
     let timer = sys::thread_timer(250);
     let _ = ready.send(());
     sys::thread_message_loop(tick);
     sys::thread_timer_kill(timer);
     mouse_hook(false);
-    let ev = EVENTS.swap(0, SeqCst);
-    if ev != 0 {
-        d::capture_events_remove(ev);
+    key_hook(false);
+    for h in [EVENTS.swap(0, SeqCst), MENU_EVENTS.swap(0, SeqCst)] {
+        if h != 0 {
+            d::capture_events_remove(h);
+        }
     }
+}
+
+/// The keyboard hook, only while Explorer's menu after a right drop is up.
+fn key_hook(on: bool) {
+    if on && KEYS.load(SeqCst) == 0 {
+        match d::key_hook_set(on_key) {
+            Ok(h) => KEYS.store(h, SeqCst),
+            Err(e) => paste_log::write(&format!("Drag and drop: the keyboard hook couldn't start (error {e}); the menu's keys stay Windows'.")),
+        }
+    } else if !on {
+        let h = KEYS.swap(0, SeqCst);
+        if h != 0 {
+            d::key_hook_remove(h);
+        }
+    }
+}
+
+/// A right drop's menu is awaited or up: the mouse hook stays in after the drag.
+fn menu_time() -> bool {
+    WAITING.load(SeqCst) || IN_MENU.load(SeqCst)
+}
+
+/// A pop-up menu opened or closed somewhere (on the watch thread). The one Explorer opens after a right drop Choppy
+/// can do: its "Copy here" / "Move here" are Choppy's while it is up.
+fn on_menu(started: bool, h: isize) {
+    if started {
+        if !WAITING.load(SeqCst) {
+            return; // nothing awaited (or a submenu of the menu up)
+        }
+        let tid = match lock(&ARMED).as_ref() {
+            Some(a) if a.at.elapsed().as_millis() < MENU_WAIT_MS => a.tid,
+            _ => return,
+        };
+        if d::window_thread(h) != tid {
+            return; // another program's menu
+        }
+        WAITING.store(false, SeqCst);
+        let Some(menu) = d::menu_of(h) else {
+            disarm("Explorer's menu couldn't be read");
+            return;
+        };
+        let items = d::menu_items(menu);
+        let (copy_w, move_w) = WORDS.get_or_init(d::shell_drop_words);
+        let at = |w: &str| items.iter().position(|(_, t)| t == w).map(|p| p as u32);
+        let (copy, mv) = (at(copy_w), at(move_w));
+        if copy.is_none() && mv.is_none() {
+            disarm("Explorer's menu has no Copy here / Move here");
+            return;
+        }
+        let key = |p: Option<u32>| p.map_or(0, |p| letter_key(&items, p as usize));
+        *lock(&LIVE) = Some(Live { win: h, menu, copy, mv, copy_vk: key(copy), move_vk: key(mv) });
+        IN_MENU.store(true, SeqCst);
+        mouse_hook(true);
+        key_hook(true);
+    } else if lock(&LIVE).as_ref().is_some_and(|l| l.win == h) {
+        // the menu closed: Windows did what was picked there (or nothing), unless Choppy took it
+        let picked = PICKED.load(SeqCst) != 0;
+        end_menu();
+        if !picked {
+            note_left("right-click drop: another choice in Explorer's menu (or none)");
+        }
+    }
+}
+
+/// The letter that picks item `i` of the menu ("&Copy here": C) as a virtual key; 0 = none, or another item has it too.
+fn letter_key(items: &[(u32, String)], i: usize) -> u32 {
+    fn letter(t: &str) -> Option<char> {
+        let mut it = t.chars();
+        while let Some(c) = it.next() {
+            if c == '&' {
+                match it.next() {
+                    Some('&') => continue,
+                    Some(c) => return Some(c.to_ascii_uppercase()),
+                    None => return None,
+                }
+            }
+        }
+        None
+    }
+    let Some(c) = items.get(i).and_then(|(_, t)| letter(t)).filter(|c| c.is_ascii_alphanumeric()) else { return 0 };
+    if items.iter().enumerate().any(|(k, (_, t))| k != i && letter(t) == Some(c)) {
+        return 0;
+    }
+    c as u32
+}
+
+/// The right drop is Windows' after all: forgotten.
+fn disarm(why: &str) {
+    WAITING.store(false, SeqCst);
+    IN_MENU.store(false, SeqCst);
+    *lock(&ARMED) = None;
+    *lock(&LIVE) = None;
+    note_left(why);
+}
+
+/// Explorer's menu is gone: the hooks come out once no drag goes on and the let-go of a press Choppy took came.
+fn end_menu() {
+    IN_MENU.store(false, SeqCst);
+    *lock(&LIVE) = None;
+    if PICKED.swap(0, SeqCst) == 0 {
+        *lock(&ARMED) = None;
+    }
+    hooks_out_if_idle();
+}
+
+/// The keyboard hook out once no key let-go is awaited; the mouse hook once no drag, held drop, awaited menu or
+/// let-go is left (a let-go never seen is given up after 10 s).
+fn hooks_out_if_idle() {
+    if EAT_UP.load(SeqCst) != 0 || EAT_KEY.load(SeqCst) != 0 {
+        if micros().saturating_sub(EAT_AT.load(SeqCst)) < 10_000_000 {
+            if EAT_KEY.load(SeqCst) == 0 && !IN_MENU.load(SeqCst) {
+                key_hook(false);
+            }
+            return;
+        }
+        EAT_UP.store(0, SeqCst);
+        EAT_KEY.store(0, SeqCst);
+    }
+    if !IN_MENU.load(SeqCst) {
+        key_hook(false);
+    }
+    if DRAG.load(SeqCst) == 0 && !HELD.load(SeqCst) && !menu_time() {
+        mouse_hook(false);
+    }
+}
+
+/// A press in Explorer's menu (the mouse hook, while it is up): on "Copy here" / "Move here", Choppy's.
+fn menu_press(msg: u32, x: i32, y: i32) -> bool {
+    let pick = {
+        let l = lock(&LIVE);
+        let Some(l) = l.as_ref() else { return false };
+        let Some((left, top, right, bottom)) = d::window_rect(l.win) else { return false };
+        if x < left || x >= right || y < top || y >= bottom {
+            return false;
+        }
+        match d::menu_item_at(l.win, l.menu, x, y) {
+            Some(p) if Some(p) == l.copy => 1,
+            Some(p) if Some(p) == l.mv => 2,
+            _ => return false,
+        }
+    };
+    take(pick, if msg == WM_LBUTTONDOWN { WM_LBUTTONUP } else { WM_RBUTTONUP }, 0)
+}
+
+/// The keyboard hook (while Explorer's menu is up): Enter on "Copy here" / "Move here", or their letter, is Choppy's.
+fn on_key(vk: u32, msg: u32, extra: usize) -> bool {
+    if extra == OWN_MOUSE {
+        return false;
+    }
+    if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+        return EAT_KEY.compare_exchange(vk, 0, SeqCst, SeqCst).is_ok();
+    }
+    if vk != 0 && EAT_KEY.load(SeqCst) == vk {
+        return true; // the key Choppy took, repeating
+    }
+    if !IN_MENU.load(SeqCst) || sys::async_key_down(VK_CONTROL) {
+        return false;
+    }
+    let pick = {
+        let l = lock(&LIVE);
+        let Some(l) = l.as_ref() else { return false };
+        let lit = |p: Option<u32>| p.is_some_and(|p| d::menu_item_lit(l.menu, p));
+        if vk == VK_RETURN {
+            if lit(l.copy) {
+                1
+            } else if lit(l.mv) {
+                2
+            } else {
+                return false;
+            }
+        } else if vk == l.copy_vk && vk != 0 {
+            1
+        } else if vk == l.move_vk && vk != 0 {
+            2
+        } else {
+            return false;
+        }
+    };
+    take(pick, 0, vk)
+}
+
+/// Copy here (1) / Move here (2) picked: the press (and its let-go) never reach the menu; the Drop thread closes the
+/// menu and hands Choppy the files.
+fn take(pick: u32, up: u32, key: u32) -> bool {
+    if PICKED.compare_exchange(0, pick, SeqCst, SeqCst).is_err() {
+        return true; // taken already
+    }
+    IN_MENU.store(false, SeqCst);
+    EAT_AT.store(micros(), SeqCst);
+    if up != 0 {
+        EAT_UP.store(up, SeqCst);
+    }
+    if key != 0 {
+        EAT_KEY.store(key, SeqCst);
+    }
+    if !sys::post_thread_message(DROP_TID.load(SeqCst), WM_APP_DROP) {
+        PICKED.store(0, SeqCst);
+        EAT_UP.store(0, SeqCst);
+        EAT_KEY.store(0, SeqCst);
+        IN_MENU.store(true, SeqCst);
+        return false;
+    }
+    true
 }
 
 fn mouse_hook(on: bool) {
@@ -179,12 +438,12 @@ fn on_capture(started: bool, h: isize) {
     } else if h != 0 && DRAG.load(SeqCst) == h {
         DRAG.store(0, SeqCst);
         if !HELD.load(SeqCst) {
-            mouse_hook(false);
+            hooks_out_if_idle();
         }
     }
 }
 
-/// Every 250 ms: the watchdog, a hook left in after its drag, the WinEvent hook if it couldn't start.
+/// Every 250 ms: the watchdog, a hook left in after its drag (or its menu), the WinEvent hooks if they couldn't start.
 fn tick() {
     if HELD.load(SeqCst) {
         let held = micros().saturating_sub(HELD_AT.load(SeqCst)) / 1000;
@@ -194,24 +453,44 @@ fn tick() {
         }
         return;
     }
-    if MOUSE.load(SeqCst) != 0 {
+    // a right drop's menu that never came, or that went without its WinEvent
+    if WAITING.load(SeqCst) && lock(&ARMED).as_ref().is_none_or(|a| a.at.elapsed().as_millis() >= MENU_WAIT_MS) {
+        disarm("Explorer's menu didn't come");
+    }
+    if lock(&LIVE).as_ref().is_some_and(|l| !d::window_shown(l.win)) {
+        end_menu();
+    }
+    if MOUSE.load(SeqCst) != 0 || KEYS.load(SeqCst) != 0 {
         let drag = DRAG.load(SeqCst);
-        let fg = sys::foreground_window();
-        if drag == 0 || d::capture_in_thread_of(fg) != Some(drag) {
+        if drag != 0 && d::capture_in_thread_of(sys::foreground_window()) != Some(drag) {
             DRAG.store(0, SeqCst);
-            mouse_hook(false);
         }
+        hooks_out_if_idle();
     }
     if EVENTS.load(SeqCst) == 0 {
         EVENTS.store(d::capture_events_set(on_capture), SeqCst);
     }
+    if MENU_EVENTS.load(SeqCst) == 0 {
+        MENU_EVENTS.store(d::menu_events_set(on_menu), SeqCst);
+    }
 }
 
-/// The mouse hook's answer (on the watch thread, only while Explorer drags). Takes only the real button let go over a
-/// folder's view in Explorer or on the desktop (a button typed by another program too: remote control, a script;
-/// only Choppy's own hand-back is left alone).
+/// The mouse hook's answer (on the watch thread, only while Explorer drags or its menu after a right drop is up).
+/// Takes only the real button let go over a folder's view in Explorer or on the desktop (a button typed by another
+/// program too: remote control, a script; only Choppy's own hand-back is left alone), and a press on the menu's
+/// "Copy here" / "Move here".
 fn on_mouse(msg: u32, x: i32, y: i32, extra: usize) -> bool {
-    if msg != WM_LBUTTONUP || extra == OWN_MOUSE || HELD.load(SeqCst) {
+    if extra == OWN_MOUSE {
+        return false;
+    }
+    // the let-go of a press Choppy took in Explorer's menu
+    if (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) && EAT_UP.compare_exchange(msg, 0, SeqCst, SeqCst).is_ok() {
+        return true;
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) && IN_MENU.load(SeqCst) {
+        return menu_press(msg, x, y);
+    }
+    if (msg != WM_LBUTTONUP && msg != WM_RBUTTONUP) || HELD.load(SeqCst) {
         return false;
     }
     let drag = DRAG.load(SeqCst);
@@ -235,6 +514,7 @@ fn on_mouse(msg: u32, x: i32, y: i32, extra: usize) -> bool {
     HELD_X.store(x, SeqCst);
     HELD_Y.store(y, SeqCst);
     HELD_AT.store(micros(), SeqCst);
+    HELD_RIGHT.store(msg == WM_RBUTTONUP, SeqCst);
     HELD.store(true, SeqCst);
     if !sys::post_thread_message(DROP_TID.load(SeqCst), WM_APP_DROP) {
         HELD.store(false, SeqCst);
@@ -248,7 +528,13 @@ fn give_back() -> bool {
     if HELD.compare_exchange(true, false, SeqCst, SeqCst).is_err() {
         return false;
     }
-    d::send_mouse(HELD_X.load(SeqCst), HELD_Y.load(SeqCst), true, OWN_MOUSE);
+    let (x, y) = (HELD_X.load(SeqCst), HELD_Y.load(SeqCst));
+    if HELD_RIGHT.load(SeqCst) {
+        d::send_mouse(x, y, false, OWN_MOUSE);
+        d::send_right_up(OWN_MOUSE);
+    } else {
+        d::send_mouse(x, y, true, OWN_MOUSE);
+    }
     true
 }
 
@@ -269,6 +555,8 @@ fn drop_thread(ready: mpsc::Sender<()>) {
     }
     let _ = ready.send(());
     sys::thread_message_loop_with(WM_APP_DROP, || match &zone {
+        // "Copy here" / "Move here" picked in Explorer's menu after a right drop
+        _ if PICKED.load(SeqCst) != 0 && !HELD.load(SeqCst) => menu_pick(),
         Some(z) => {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(z))).is_err() {
                 z.hide();
@@ -289,6 +577,8 @@ fn drop_thread(ready: mpsc::Sender<()>) {
 fn handle(zone: &DropZone) {
     let (x, y) = (HELD_X.load(SeqCst), HELD_Y.load(SeqCst));
     let t0 = Instant::now();
+    // the thread of the window dropped on: with the right button, its menu comes from it
+    let tid = d::window_thread(d::window_at(x, y));
     let (dest, desktop) = match target(x, y) {
         Ok(t) => t,
         Err(why) => {
@@ -319,6 +609,10 @@ fn handle(zone: &DropZone) {
         }
         return;
     };
+    if HELD_RIGHT.load(SeqCst) {
+        right_drop(zone, files, dest, desktop, tid, x, y);
+        return;
+    }
     let op = check(&files, &dest, desktop).and_then(|()| {
         match d::shell_drop_effect(&dest, &data, keys, x, y, allowed, zone.win()) {
             Some(e) if e == DROPEFFECT_MOVE => Ok(true),
@@ -365,6 +659,48 @@ fn handle(zone: &DropZone) {
     ));
     if let Some(f) = *lock(&ON_DROP) {
         sys::win::post(Box::new(move || f(files, dest, is_move)));
+    }
+}
+
+/// A drop with the right button, the files known: Windows' own menu comes up as always (the let-go goes back to
+/// Explorer's window); when the files are Choppy's to copy there, its "Copy here" / "Move here" are Choppy's.
+fn right_drop(zone: &DropZone, files: Vec<WString>, dest: WString, desktop: bool, tid: u32, x: i32, y: i32) {
+    hide(zone);
+    if let Err(why) = check(&files, &dest, desktop) {
+        if give_back() {
+            note_left(&format!("right-click drop: {why}"));
+        }
+        return;
+    }
+    *lock(&ARMED) = Some(Armed { files, dest, tid, at: Instant::now() });
+    WAITING.store(true, SeqCst);
+    // the drag looks at Explorer's window again (Choppy's drop target is gone), then the button goes up there
+    d::send_mouse(x + 1, y, false, OWN_MOUSE);
+    d::send_mouse(x, y, false, OWN_MOUSE);
+    give_back();
+}
+
+/// "Copy here" / "Move here" picked in Explorer's menu (on the Drop thread): the menu closes as with Esc (Windows does
+/// nothing) and Choppy copies or moves the files.
+fn menu_pick() {
+    let is_move = PICKED.load(SeqCst) == 2;
+    let armed = lock(&ARMED).take();
+    let win = lock(&LIVE).as_ref().map(|l| l.win);
+    if let Some(w) = win {
+        d::close_menu(w);
+    }
+    let Some(a) = armed else { return };
+    let n = a.files.len();
+    TAKEN.fetch_add(1, SeqCst);
+    paste_log::write(&format!(
+        "Choppy: {}{n}{} to {} (right-click drag, {} in Explorer's menu)",
+        if is_move { "move " } else { "copy " },
+        if n == 1 { " item" } else { " items" },
+        a.dest,
+        if is_move { "Move here" } else { "Copy here" }
+    ));
+    if let Some(f) = *lock(&ON_DROP) {
+        sys::win::post(Box::new(move || f(a.files, a.dest, is_move)));
     }
 }
 
