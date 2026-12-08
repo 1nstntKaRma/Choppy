@@ -64,8 +64,12 @@ const PAGE_BAR: u32 = 29;
 const ALL_DRIVES: u32 = 30;
 const PCT_USED: u32 = 31;
 const PCT_FREE: u32 = 32;
+/// the "..." at the start of the path above the rings (parts left out for room): a menu of them
+const CRUMB_MORE: u32 = 33;
 /// the parts of the path above the rings: CRUMB + n
 const CRUMB: u32 = 100;
+/// the parts of that path above the scan's own folder (My Computer, its drive, the folders over it): PRE + n
+const PRE: u32 = 250;
 /// the start page's drives: DRIVE + n
 const DRIVE: u32 = 300;
 /// the kinds list: KIND + n
@@ -400,6 +404,8 @@ pub struct SizeupContent {
     started: Option<Instant>,
     /// the inner ring's folders and their colors
     ring_colors: HashMap<u32, u32>,
+    /// the parts of the path above the rings left out for room (behind its "..."): their ids and names
+    crumbs_hidden: Vec<(u32, String)>,
     /// My Computer is scanned once the drives are known (Explorer's "SizeUp My Computer")
     pending_computer: bool,
 }
@@ -513,6 +519,7 @@ impl SizeupContent {
             place_arrow: false,
             started: None,
             ring_colors: HashMap::new(),
+            crumbs_hidden: Vec::new(),
             pending_computer: false,
             icon: None,
             is_max: false,
@@ -613,6 +620,67 @@ impl SizeupContent {
         if !roots.is_empty() {
             self.start(h, roots);
         }
+    }
+
+    /// Above a scan of one folder or drive, the parts of its path for the path above the rings: My Computer (None;
+    /// not for a network path), the drive (or \\server\share) and each folder over the scan's own one, with the path
+    /// each scans; and the scan's own folder by its own name ("Library", "C:\"). Nothing for My Computer's scan.
+    fn path_above(&self) -> (Vec<(String, Option<WString>)>, Option<String>) {
+        let none = (Vec::new(), None);
+        let Some(s) = &self.scan else { return none };
+        if s.roots.len() != 1 {
+            return none;
+        }
+        let root = s.roots[0].to_string_lossy();
+        let p = root.trim_end_matches('\\');
+        let (base, rest, computer) = if let Some(r) = p.strip_prefix("\\\\") {
+            // \\server\share\...; not \\?\ or \\.\ paths
+            if r.starts_with('?') || r.starts_with('.') {
+                return none;
+            }
+            let mut it = r.splitn(3, '\\');
+            let (Some(server), Some(share)) = (it.next(), it.next()) else { return none };
+            (format!("\\\\{server}\\{share}"), it.next().unwrap_or(""), false)
+        } else if p.len() >= 2 && p.as_bytes()[1] == b':' && p.as_bytes()[0].is_ascii_alphabetic() {
+            (format!("{}\\", &p[..2]), p.get(3..).unwrap_or(""), true)
+        } else {
+            return none;
+        };
+        let folders: Vec<&str> = rest.split('\\').filter(|x| !x.is_empty()).collect();
+        let mut above: Vec<(String, Option<WString>)> = Vec::new();
+        if computer {
+            above.push(("My Computer".to_string(), None));
+        }
+        let Some((own, over)) = folders.split_last() else { return (above, Some(base)) };
+        above.push((base.clone(), Some(WString::from(base.as_str()))));
+        let mut path = WString::from(base.as_str());
+        for f in over {
+            path = crate::engine::paths::combine(&path, &WString::from(*f));
+            above.push((f.to_string(), Some(path.clone())));
+        }
+        (above, Some(own.to_string()))
+    }
+
+    /// A part of the path above the rings: above the scan's own folder, a new scan of it (My Computer: every drive in
+    /// it); within the scan, that folder goes in the middle.
+    fn crumb_click(&mut self, h: &mut Host, id: u32) {
+        if (PRE..PRE + 50).contains(&id) {
+            let (above, _) = self.path_above();
+            if let Some((_, target)) = above.get((id - PRE) as usize).cloned() {
+                match target {
+                    None => self.scan_computer(h),
+                    Some(p) => self.start(h, vec![p]),
+                }
+            }
+        } else if let Some(s) = self.scan.clone() {
+            let t = lock(&s.tree);
+            let mut chain: Vec<u32> = t.ancestors(self.center(&t)).collect();
+            chain.reverse();
+            if let Some(&d) = chain.get((id - CRUMB) as usize) {
+                self.reveal_item(&t, Item::Dir(d));
+            }
+        }
+        h.invalidate();
     }
 
     fn rescan(&mut self, h: &mut Host) {
@@ -1680,36 +1748,69 @@ impl SizeupContent {
             v.reverse();
             v
         };
-        // as much of the path as fits beside the buttons, its end first (each part's width guessed from its letters)
+        // the whole path: above a scan of one folder or drive, My Computer, its drive and the folders over it (each
+        // scanned when clicked), then the scan's own folders down to the one in the middle (shown when clicked)
+        let (above, own) = self.path_above();
+        let mut parts: Vec<(u32, String, String)> = above
+            .iter()
+            .enumerate()
+            .map(|(i, (name, path))| {
+                let tip = match path {
+                    None => "Scans My Computer".to_string(),
+                    Some(p) => format!("Scans {p}"),
+                };
+                (PRE + i as u32, name.clone(), tip)
+            })
+            .collect();
+        for (k, &d) in chain.iter().enumerate() {
+            let name = match (&own, k) {
+                (Some(o), 0) => o.clone(),
+                _ => String::from_utf16_lossy(t.name(t.dirs[d as usize].name)),
+            };
+            let tip = if k + 1 == chain.len() { "The folder in the middle of the rings" } else { "Shows this folder in the middle" };
+            parts.push((CRUMB + k as u32, name, tip.to_string()));
+        }
+        // as much of it as fits beside the buttons, its end first (each part's width guessed from its letters); a name
+        // is cut only when it is longer than a part may be
         let side_w = if self.win_size.0 > 0.0 { self.side_share() * (self.win_size.0 - 2.0 - SPLIT) } else { 480.0 };
         let room = (side_w - (5.0 * 46.0 + 9.0) - 30.0).max(70.0);
-        let names: Vec<String> = chain.iter().map(|&d| String::from_utf16_lossy(t.name(t.dirs[d as usize].name))).collect();
-        let mut first = chain.len();
+        const PART_MAX: f64 = 260.0;
+        let mut first = parts.len();
         let mut used = 0.0;
-        for k in (0..chain.len()).rev() {
-            let w = (names[k].chars().count() as f64 * 7.4 + 12.0).min(150.0) + 16.0;
-            if first < chain.len() && used + w > room {
+        for k in (0..parts.len()).rev() {
+            let w = (parts[k].1.chars().count() as f64 * 7.6 + 12.0).min(PART_MAX) + 16.0;
+            if first < parts.len() && used + w > room {
                 break;
             }
             used += w;
             first = k;
         }
+        self.crumbs_hidden = parts[..first].iter().map(|(id, name, _)| (*id, name.clone())).collect();
         let mut crumbs = hstack().vcenter().m(12.0, 0.0, 4.0, 0.0);
         if first > 0 {
-            crumbs.push(text("...", sf(13.0, NORMAL), FAINT).vcenter().m(4.0, 0.0, 2.0, 0.0));
+            // the parts left out, a click away
+            let hot = ui.is_hot(CRUMB_MORE);
+            crumbs.push(
+                border(hot.then_some(Fill::Solid(0xFF262B32)), None, 0.0, 5.0, Th::hv(6.0, 3.0))
+                    .id(CRUMB_MORE)
+                    .hand()
+                    .vcenter()
+                    .tip("The rest of the path")
+                    .child(text("...", sf(13.0, SEMI), if hot { LINK } else { DIM })),
+            );
             crumbs.push(text("\u{E76C}", icons(8.0), FAINT).vcenter().m(2.0, 1.0, 2.0, 0.0));
         }
-        for (k, name) in names.iter().enumerate().skip(first) {
-            let last = k + 1 == chain.len();
-            let id = CRUMB + k as u32;
+        let n = parts.len();
+        for (k, (id, name, tip)) in parts.into_iter().enumerate().skip(first) {
+            let last = k + 1 == n;
             let fg = if last { TEXT } else if ui.is_hot(id) { LINK } else { DIM };
             crumbs.push(
                 border(ui.is_hot(id).then_some(Fill::Solid(0xFF262B32)), None, 0.0, 5.0, Th::hv(5.0, 3.0))
                     .id(id)
                     .hand()
                     .vcenter()
-                    .tip(if last { "The folder in the middle of the rings" } else { "Shows this folder in the middle" })
-                    .child(text(name.clone(), sf(13.0, if last { SEMI } else { NORMAL }), fg).trimmed().max_w(150.0)),
+                    .tip(tip)
+                    .child(text(name, sf(13.0, if last { SEMI } else { NORMAL }), fg).trimmed().max_w(PART_MAX)),
             );
             if !last {
                 crumbs.push(text("\u{E76C}", icons(8.0), FAINT).vcenter().m(2.0, 1.0, 2.0, 0.0));
@@ -3041,6 +3142,8 @@ impl SizeupContent {
                     "pctused" => PCT_USED,
                     "pctfree" => PCT_FREE,
                     r if r.starts_with("crumb ") => CRUMB + r[6..].parse::<u32>().unwrap_or(0),
+                    r if r.starts_with("pre ") => PRE + r[4..].parse::<u32>().unwrap_or(0),
+                    "more" => CRUMB_MORE,
                     r if r.starts_with("drive ") => DRIVE + r[6..].parse::<u32>().unwrap_or(0),
                     r if r.starts_with("row ") => ROW + r[4..].parse::<u32>().unwrap_or(0),
                     _ => return "unknown".into(),
@@ -3137,10 +3240,10 @@ impl SizeupContent {
     }
 }
 
-/// How full a drive is, as a color: a clear, vivid green while it has room (good), then yellow, orange and red as it
+/// How full a drive is, as a color: a clear green while it has room (good), then yellow, orange and red as it
 /// fills up.
 fn fill_color(f: f64) -> u32 {
-    const STOPS: [(f64, u32); 6] = [(0.0, 0xFF18C95C), (0.55, 0xFF2FDB66), (0.72, 0xFFE2C93C), (0.85, 0xFFF29A3A), (0.93, 0xFFF25A50), (1.0, 0xFFF25A50)];
+    const STOPS: [(f64, u32); 6] = [(0.0, 0xFF1FA34F), (0.55, 0xFF2BB35A), (0.72, 0xFFE2C93C), (0.85, 0xFFF29A3A), (0.93, 0xFFF25A50), (1.0, 0xFFF25A50)];
     let f = f.clamp(0.0, 1.0);
     let k = STOPS.iter().position(|s| s.0 >= f).unwrap_or(STOPS.len() - 1).max(1);
     let ((f0, c0), (f1, c1)) = (STOPS[k - 1], STOPS[k]);
@@ -3609,17 +3712,27 @@ impl Content for SizeupContent {
                 self.side_top = 0.0;
                 self.save_soon(h);
             }
-            _ if (CRUMB..CRUMB + 200).contains(&id) => {
-                // a part of the path above the rings: that folder goes in the middle
-                if let Some(s) = self.scan.clone() {
-                    let t = lock(&s.tree);
-                    let mut chain: Vec<u32> = t.ancestors(self.center(&t)).collect();
-                    chain.reverse();
-                    if let Some(&d) = chain.get((id - CRUMB) as usize) {
-                        self.reveal_item(&t, Item::Dir(d));
-                    }
+            CRUMB_MORE => {
+                // the parts of the path left out for room, first to last
+                let items: Vec<MenuItem> = self
+                    .crumbs_hidden
+                    .iter()
+                    .map(|(id, name)| {
+                        let glyph = if *id == PRE && name == "My Computer" {
+                            "\u{E977}"
+                        } else if name.ends_with(":\\") || name.starts_with("\\\\") {
+                            "\u{EDA2}"
+                        } else {
+                            "\u{ED25}"
+                        };
+                        MenuItem::new(*id, glyph, name.clone(), "")
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    popup_menu::show(h.win, items, move |id| crate::app::with_sizeup(move |c, h| c.crumb_click(h, id)));
                 }
             }
+            _ if (CRUMB..PRE + 50).contains(&id) => self.crumb_click(h, id),
             _ if (PLACE..ROW).contains(&id) => {
                 // a place: scanned (unless the press opened or closed it)
                 if !std::mem::take(&mut self.place_arrow) {

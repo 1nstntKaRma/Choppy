@@ -1372,23 +1372,6 @@ pub fn tray_tip(tip: &str) {
     });
 }
 
-/// A balloon over the tray icon (NotifyIcon.ShowBalloonTip, no icon).
-pub fn tray_balloon(title: &str, text: &str, ms: u32) {
-    TRAY.with(|t| {
-        if let Some(d) = t.borrow_mut().as_mut() {
-            let mut b = *d;
-            b.uFlags = NIF_INFO;
-            copy_w(&mut b.szInfoTitle, title);
-            copy_w(&mut b.szInfo, text);
-            b.Anonymous.uTimeout = ms;
-            b.dwInfoFlags = NIIF_NONE;
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &b);
-            }
-        }
-    });
-}
-
 pub fn tray_remove() {
     TRAY.with(|t| {
         if let Some(d) = t.borrow_mut().take() {

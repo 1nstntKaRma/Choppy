@@ -781,9 +781,16 @@ impl El {
                 s
             }
             Kind::Text { runs, wrap, trim, align, line_h, pad } => {
-                // a trimmed or wrapped text is laid out again for the width it really got
+                // a trimmed or wrapped text is laid out again for the width it really got - but a trimmed line that
+                // was measured with more room and fits the width it got (within a DIP the rounding took) stays as it
+                // was: laid out again, it would lose its last letters to "..." for a fraction of a pixel
                 let avail = (s.0 - pad.w()).max(0.0);
-                if (*wrap || *trim || *align != TextAlign::Left) && (avail - self.text_w).abs() > 1e-6 {
+                let fits = *trim
+                    && !*wrap
+                    && *align == TextAlign::Left
+                    && (self.text_w == 0.0 || self.text_w >= avail)
+                    && self.text.as_ref().is_some_and(|t| t.w <= avail + 1.0);
+                if !fits && (*wrap || *trim || *align != TextAlign::Left) && (avail - self.text_w).abs() > 1e-6 {
                     let r: Vec<(&str, Font, Argb)> = runs.iter().map(|r| (r.0.as_str(), r.1, r.2)).collect();
                     let o = TextOpts { max_w: avail.max(0.01), trim: *trim, wrap: *wrap, align: *align, line_height: *line_h, ideal: lx.ideal };
                     self.text = Some(lx.g.text(&r, &o, lx.scale));

@@ -50,7 +50,7 @@ struct State {
     test_launch: Option<String>,
     /// the last Check now (the settings' button, the tray menu's item): what it found, and when
     asked: Option<(Asked, Instant)>,
-    /// it came from the tray menu: the answer shows over the tray icon
+    /// it came from the tray menu (the settings it opened show the answer)
     asked_tray: bool,
     /// a Check now got its answer in this run: an update it found shows even with Check for updates off
     asked_ok: bool,
@@ -240,7 +240,8 @@ fn tick() {
 }
 
 /// Check now (the settings' button, the tray menu's item): asks GitHub at once, whatever the settings plan, and says
-/// what it found - in the settings, or over the tray icon. An update it finds shows as one the plan found would.
+/// what it found in the settings (the tray's item opens them). An update it finds shows as one the plan found would.
+/// Choppy shows no Windows notifications.
 pub fn check_now(from_tray: bool) {
     if crate::app::elevated() || phase() == Phase::Updating {
         return;
@@ -303,21 +304,10 @@ fn looked(r: Result<String, String>) {
             Ok(tag) => Asked::Failed(format!("GitHub named the latest release \"{tag}\"")),
             Err(e) => Asked::Failed(e.clone()),
         };
-        let tray = st(|s| {
+        st(|s| {
             s.asked_ok |= matches!(a, Asked::Found(_));
             s.asked = Some((a.clone(), Instant::now()));
-            s.asked_tray
         });
-        if tray {
-            let now = env!("CHOPPY_VERSION");
-            let note = match &a {
-                Asked::Found(t) if newer(t, now) => format!("Choppy {t} is out. \"Update to {t}\" is at the top of this menu."),
-                Asked::Found(_) => format!("Choppy v{now} is the latest version."),
-                Asked::Failed(e) => format!("Couldn't check for updates: {}", e.trim()),
-                Asked::Checking => String::new(),
-            };
-            crate::app::tray_balloon(&note.chars().take(250).collect::<String>());
-        }
     }
     match r {
         Ok(tag) if valid_tag(&tag) => {
@@ -440,15 +430,14 @@ fn run_script(tag: &str, then: &str, dry: bool) -> Result<std::process::Child, S
 }
 
 /// `--updated <tag> settings|tray`: the new Choppy, right after the update. The settings it was started from open
-/// again (they say "Updated to vX" for a moment); from the tray, a note over the tray icon.
+/// again (they say "Updated to vX" for a moment); from the tray, Choppy just goes on in the tray (no Windows
+/// notification).
 pub fn updated(tag: &str, settings: bool) {
     let tag = if valid_tag(tag) { tag.to_string() } else { format!("v{}", env!("CHOPPY_VERSION")) };
     st(|s| s.just_updated = Some((tag.clone(), Instant::now())));
     refresh_ui();
     if settings || !crate::app::with(|a| a.tray).unwrap_or(false) {
         crate::app::show_settings(None);
-    } else {
-        crate::app::tray_balloon(&format!("Choppy is updated to {tag}."));
     }
 }
 

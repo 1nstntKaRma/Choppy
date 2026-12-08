@@ -1172,10 +1172,9 @@ impl MainContent {
                 h.win.minimize(); // no tray for the administrator copy
                 return;
             }
-            // the copy keeps going; the tray icon brings the window back
+            // the copy keeps going; the tray icon brings the window back (no Windows notification about it)
             crate::app::ensure_tray();
             h.win.hide();
-            crate::app::tray_balloon("Choppy keeps copying here. Click the icon to see it.");
             return;
         }
         h.close();

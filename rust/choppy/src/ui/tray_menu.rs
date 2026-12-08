@@ -85,7 +85,7 @@ impl Content for TrayMenu {
         let list = list
             .child(Self::item(ui, SHOW, "Show Choppy", None))
             .child(Self::item(ui, SETTINGS, "Settings", None));
-        // nothing found yet: ask now (the answer shows over the tray icon); the administrator copy never looks
+        // nothing found yet: ask now (the settings open and show the answer); the administrator copy never looks
         let list = if self.update.is_none() && !crate::app::elevated() {
             list.child(Self::item(ui, CHECK, "Check for updates", None).tip("Asks GitHub now whether a newer Choppy is out"))
         } else {
@@ -110,7 +110,11 @@ impl Content for TrayMenu {
             }),
             QUIT => Box::new(crate::app::quit_from_tray),
             UPDATE => Box::new(|| crate::update::click(false)),
-            CHECK => Box::new(|| crate::update::check_now(true)),
+            CHECK => Box::new(|| {
+                // the answer shows in the settings (never a Windows notification)
+                crate::app::show_settings(None);
+                crate::update::check_now(true)
+            }),
             _ => return,
         };
         win::post_local(job);

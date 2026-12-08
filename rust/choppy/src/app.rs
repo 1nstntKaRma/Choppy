@@ -1081,12 +1081,6 @@ pub fn set_tray_text(text: &str) {
     win::tray_tip(&t);
 }
 
-pub fn tray_balloon(text: &str) {
-    if with(|a| a.tray).unwrap_or(false) {
-        win::tray_balloon("Choppy", text, 3000);
-    }
-}
-
 pub fn quit_from_tray() {
     let go = || {
         let m = manager();
