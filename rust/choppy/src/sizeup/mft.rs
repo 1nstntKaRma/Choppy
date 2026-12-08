@@ -435,24 +435,14 @@ pub fn read_drive(letter: char, shown: &WString, slow_seek: bool, folder: Option
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let pieces: Vec<Mutex<Option<Piece>>> = (0..parts.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
-        for t in 0..threads.min(parts.len().max(1)) {
-            let (next, failed, pieces, extents, parts, h0) = (&next, &failed, &pieces, &extents, &parts, &h);
+        for _ in 0..threads.min(parts.len().max(1)) {
+            // all through the one handle: each drive handle opened held up every program writing to the drive for
+            // a moment (up to seconds on a busy one)
+            let (next, failed, pieces, extents, parts, h) = (&next, &failed, &pieces, &extents, &parts, &h);
             sc.spawn(move || {
-                let own;
-                let h = if t == 0 {
-                    h0
-                } else {
-                    match vol::open_volume(letter, true) {
-                        Ok(x) => {
-                            own = x;
-                            &own
-                        }
-                        Err(e) => {
-                            *lock(failed) = Some(sys::win32_message(e));
-                            return;
-                        }
-                    }
-                };
+                // the table's big reads give way to the other programs' (and this PC's windows'): at full priority
+                // they held a small read elsewhere on the drive up to half a second
+                sys::set_thread_low_io_priority();
                 let Some(mut mem) = Memory::commit(chunk as usize) else {
                     *lock(failed) = Some("no memory".into());
                     return;

@@ -4,7 +4,8 @@
 use core::ffi::c_void;
 
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, ReadFile};
-use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::CreateEventW;
 
 use super::{Handle, create_file, win32_code};
 use crate::wstr::WString;
@@ -15,6 +16,7 @@ const SHARE_ALL: u32 = 7;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 /// NTFS's numbers for a drive (NTFS_VOLUME_DATA_BUFFER).
 #[derive(Clone, Copy, Debug, Default)]
@@ -30,10 +32,11 @@ pub struct NtfsData {
 }
 
 /// The drive `letter` opened for reading as a whole ("\\.\C:"); needs administrator rights. `direct` = no copy in
-/// Windows' cache (reads must then start and end on sectors, into page-aligned memory).
+/// Windows' cache (reads must then start and end on sectors, into page-aligned memory), and several reads at once
+/// through the one handle: each drive handle that is opened costs a pause in every program writing to that drive.
 pub fn open_volume(letter: char, direct: bool) -> Result<Handle, u32> {
     let path = WString::from(format!(r"\\.\{}:", letter.to_ascii_uppercase()));
-    let flags = if direct { FILE_FLAG_NO_BUFFERING } else { FILE_FLAG_SEQUENTIAL_SCAN };
+    let flags = if direct { FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED } else { FILE_FLAG_SEQUENTIAL_SCAN };
     create_file(&path, GENERIC_READ, SHARE_ALL, OPEN_EXISTING, flags)
 }
 
@@ -56,14 +59,24 @@ pub fn ntfs_data(h: &Handle) -> Result<NtfsData, u32> {
     })
 }
 
-/// Reads `buf.len()` bytes at `offset` of the drive (each thread its own handle: Windows runs the reads of one
-/// handle one after another). Ok = the bytes read.
+/// Reads `buf.len()` bytes at `offset` of the drive and waits for them; several threads can read at once through one
+/// handle (`direct` handles are opened for that). Ok = the bytes read.
 pub fn read_at(h: &Handle, offset: u64, buf: &mut [u8]) -> Result<usize, u32> {
+    const ERROR_IO_PENDING: u32 = 997;
+    let ev = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| win32_code(&e))?;
+    let ev = Handle(ev);
     let mut ov = OVERLAPPED::default();
     ov.Anonymous.Anonymous.Offset = offset as u32;
     ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    ov.hEvent = ev.0;
+    if let Err(e) = unsafe { ReadFile(h.0, Some(buf), None, Some(&mut ov)) } {
+        let code = win32_code(&e);
+        if code != ERROR_IO_PENDING {
+            return Err(code);
+        }
+    }
     let mut n = 0u32;
-    unsafe { ReadFile(h.0, Some(buf), Some(&mut n), Some(&mut ov)) }.map_err(|e| win32_code(&e))?;
+    unsafe { GetOverlappedResult(h.0, &ov, &mut n, true) }.map_err(|e| win32_code(&e))?;
     Ok(n as usize)
 }
 

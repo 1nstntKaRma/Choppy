@@ -148,6 +148,20 @@ pub fn set_thread_priority_above_normal() {
     }
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSetInformationThread(h: HANDLE, class: i32, info: *const c_void, len: u32) -> i32;
+}
+
+/// The calling thread's disk reads give way to the other programs' (ThreadIoPriority = IoPriorityLow): a big read of
+/// Choppy's then no longer holds up a small one elsewhere on the same disk (a window waiting on it would pause), and
+/// alone on the disk it is as fast. false = not set.
+pub fn set_thread_low_io_priority() -> bool {
+    const THREAD_IO_PRIORITY: i32 = 22;
+    const IO_PRIORITY_LOW: u32 = 1;
+    unsafe { NtSetInformationThread(GetCurrentThread(), THREAD_IO_PRIORITY, &IO_PRIORITY_LOW as *const u32 as *const c_void, 4) >= 0 }
+}
+
 /// Thread.Sleep(ms) as .NET Framework does it: Win32 Sleep, which wakes on the system timer's tick (15.6 ms unless this
 /// process asked for finer), so 100 ms is about 109 here. Rust's std::thread::sleep waits on a high-resolution timer
 /// (exactly 100 ms): the engine's naps then end at other moments than the C#'s - the idle workers' naps decide when a
