@@ -17,12 +17,14 @@
 </p>
 
 <p align="center">
-  <picture><img src="screenshots/trees-preview.webp" width="760" alt="Chopping Trees - a scan with its rings and file types, the start page with its drives, the biggest files"></picture>
+  <picture><img src="screenshots/benchmark-preview.webp" width="760" alt="Choppy - Benchmark window and its report"></picture>
 </p>
 
 <p align="center">
-  <picture><img src="screenshots/benchmark-preview.webp" width="760" alt="Choppy - Benchmark window and its report"></picture>
+  <picture><img src="screenshots/trees-preview.webp" width="760" alt="Chopping Trees - a scan with its rings and file types, the start page with its drives, the biggest files"></picture>
 </p>
+
+
 
 ---
 
